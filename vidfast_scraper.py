@@ -1,20 +1,27 @@
 import sys
+import asyncio
 if sys.platform == "win32":
-    import asyncio
     try:
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     except Exception:
         pass
 import os
 import time
+import json
+import hmac
+import math
+import uuid
+import random
+import threading
 import base64
 import struct
-import sys
 import re
 import urllib.parse
 import subprocess
 import hashlib
 import concurrent.futures
+from collections import defaultdict
+from bs4 import BeautifulSoup
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, StreamingResponse, RedirectResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -126,6 +133,13 @@ def encrypt_token(media_id: str) -> str:
     full_payload = NONCE + encrypted.ciphertext
     return base64.urlsafe_b64encode(full_payload).decode("utf-8").rstrip("=")
 
+def _clean_proxy_param(val: str) -> str:
+    if not val:
+        return val
+    if val.lower().startswith(("http%3a", "https%3a")):
+        return urllib.parse.unquote(val)
+    return val
+
 def get_upstream_headers(target_url: str, referer: str = None, origin: str = None) -> dict:
     headers = {}
     if "zenoak" in target_url or "laserlamp" in target_url or "vidfast" in (referer or ""):
@@ -165,12 +179,15 @@ def get_upstream_headers(target_url: str, referer: str = None, origin: str = Non
                             headers["Referer"] = part.split("=", 1)[1]
             except Exception:
                 pass
+    elif "hakunaymatata" in target_url or "bcdn.hakunaymatata" in target_url:
+        headers["Origin"] = "https://vidlink.pro"
     elif referer:
+        headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         headers["Referer"] = referer
         if origin:
             headers["Origin"] = origin
-    elif "hakunaymatata" in target_url or "bcdn" in target_url:
-        headers["Origin"] = "https://vidlink.pro"
+    elif "pixeldrain" in target_url or "r2.cloudflarestorage" in target_url or "r2.dev" in target_url or "hubcloud" in target_url:
+        headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     return headers
 
 def srt_to_vtt(srt_text: str) -> str:
@@ -828,24 +845,660 @@ def get_vidsrc_direct_stream(media_id: str, is_tv: bool = False, season: int = 1
         print(f"[WARN] Vidsrc direct extractor error: {e}")
     return {}
 
+# ==========================================
+# 3B. MovieBox & 4KHDHub Providers (Ported from MovieBox-Tui)
+# ==========================================
+MOVIEBOX_SECRET_BYTES = b"\xef\xa8\x91\x97\x4e\xec\xd3\x14\x8d\xf6\x3a\xa6\x11\x60\x2d\xef\xd1\x01\x25\x9b\xa5\x21\x02\x2c\x57\xae\x05\x66\xbd\x8e"
+MOVIEBOX_CERT_SHA256 = "03d4b741632d136bc23e2de4c6adcdb7712f1980b619c183221801730bbd0410"
+MOVIEBOX_HOST_POOL = [
+    "https://api6.aoneroom.com",
+    "https://api5.aoneroom.com",
+    "https://api4.aoneroom.com",
+    "https://api4sg.aoneroom.com",
+    "https://api3.aoneroom.com",
+    "https://api6sg.aoneroom.com",
+    "https://api.inmoviebox.com",
+]
+MOVIEBOX_RETRY_CODES = {403, 406, 407, 429, 500, 502, 503, 504}
+MOVIEBOX_STREAM_REFERER = "https://sportslive.wine/"
+
+def _is_moviebox_deprecation_url(url: str) -> bool:
+    low = (url or "").lower()
+    return (
+        "1c7de0bd3393702d9191801f15f88f8d" in low
+        or "9a0461bc39da389663bf3dbb17091d3f" in low
+        or "b164fbfb4347792950bdfbfb563d39d9" in low
+        or "/notice.mp4" in low
+        or ("macdn.aoneroom.com" in low and "/other/" in low)
+        or "fzmovies." in low
+    )
+
+class MovieBoxDirectClient:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._token = None
+        self._token_exp = 0
+        self._host_idx = 0
+        vc = random.choice([50020117, 50020118, 50020119, 50020120, 50020121])
+        self._ua = f"com.community.oneroom/{vc} (Linux; U; Android 12; en_US; 2201117TY; Build/S1B.220414.015; Cronet/135.0.7012.3)"
+        self._info = {
+            "package_name": "com.community.oneroom",
+            "version_name": "4.0.01.0813.03",
+            "version_code": vc,
+            "os": "android",
+            "os_version": "12",
+            "install_ch": "ps",
+            "device_id": uuid.uuid4().hex,
+            "install_store": "ps",
+            "gaid": str(uuid.uuid4()),
+            "brand": "Redmi",
+            "model": "2201117TY",
+            "system_language": "en",
+            "net": "NETWORK_WIFI",
+            "region": "US",
+            "timezone": "Asia/Kolkata",
+            "sp_code": "40401",
+            "X-Play-Mode": "2",
+        }
+        prefix = random.choice(["103.241", "49.36", "117.195", "106.198", "122.162", "157.32"])
+        self._ip = f"{prefix}.{random.randint(1, 254)}.{random.randint(1, 254)}"
+
+    @staticmethod
+    def _md5_hex(data: bytes) -> str:
+        return hashlib.md5(data).hexdigest()
+
+    @staticmethod
+    def _sorted_query(url: str) -> str:
+        parsed = urllib.parse.urlparse(url)
+        pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        if not pairs:
+            return ""
+        grouped = defaultdict(list)
+        for k, v in pairs:
+            grouped[k].append(v)
+        parts = []
+        for k in sorted(grouped.keys()):
+            for v in grouped[k]:
+                parts.append(f"{k}={v}")
+        return "&".join(parts)
+
+    def _signed_headers(self, method: str, url: str, body_str: str = None, token: str = None) -> dict:
+        ts = int(time.time() * 1000)
+        ts_str = str(ts)
+        client_token = f"{ts_str},{self._md5_hex(ts_str[::-1].encode())}"
+
+        stamp = f"{ts // 1000}{ts % 1000:03d}000{random.randint(0, 999)}"
+        build_tag = f"{stamp}.{self._md5_hex(f'{MOVIEBOX_CERT_SHA256}oneroom{stamp}'.encode())}"
+
+        parsed = urllib.parse.urlparse(url)
+        q = self._sorted_query(url)
+        canonical_url = f"{parsed.path}?{q}" if q else parsed.path
+        if body_str is not None:
+            b = body_str.encode("utf-8")
+            body_hash = self._md5_hex(b[:102400])
+            body_len = str(len(b))
+        else:
+            body_hash, body_len = "", ""
+        canonical = f"{method.upper()}\napplication/json\napplication/json\n{body_len}\n{ts}\n{body_hash}\n{canonical_url}"
+        sig = base64.b64encode(hmac.new(MOVIEBOX_SECRET_BYTES, canonical.encode("utf-8"), hashlib.md5).digest()).decode()
+
+        info = dict(self._info)
+        info["X-Client-Build"] = build_tag
+        hdrs = {
+            "User-Agent": self._ua,
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Connection": "keep-alive",
+            "x-client-token": client_token,
+            "x-tr-signature": f"{ts}|2|{sig}",
+            "x-client-build": build_tag,
+            "x-client-info": json.dumps(info, separators=(",", ":")),
+            "x-client-status": "0",
+            "x-forwarded-for": self._ip,
+        }
+        if token:
+            hdrs["Authorization"] = f"Bearer {token}"
+        return hdrs
+
+    def _request_hosts(self, method: str, path: str, body_str: str = None, token: str = None):
+        n = len(MOVIEBOX_HOST_POOL)
+        start = self._host_idx
+        for i in range(n):
+            idx = (start + i) % n
+            url = MOVIEBOX_HOST_POOL[idx] + path
+            try:
+                r = session.request(method, url, headers=self._signed_headers(method, url, body_str, token), data=body_str, timeout=8)
+                if r.status_code in MOVIEBOX_RETRY_CODES:
+                    self._host_idx = (idx + 1) % n
+                    continue
+                if r.status_code == 401:
+                    return None, 401
+                if not r.ok:
+                    return None, r.status_code
+                self._host_idx = idx
+                payload = r.json()
+                return payload.get("data", payload), 200
+            except Exception:
+                self._host_idx = (idx + 1) % n
+                continue
+        return None, 503
+
+    def _ensure_token(self, force_refresh: bool = False):
+        now = time.time()
+        if not force_refresh and self._token and now < self._token_exp:
+            return self._token
+        with self._lock:
+            now = time.time()
+            if not force_refresh and self._token and now < self._token_exp:
+                return self._token
+            data, status = self._request_hosts("POST", "/wefeed-mobile-bff/user-api/visitor-login", "{}", None)
+            if status == 200 and isinstance(data, dict) and data.get("token"):
+                self._token = data["token"]
+                self._token_exp = now + 3600
+                return self._token
+        return None
+
+    def req(self, method: str, path: str, payload: dict = None):
+        body_str = json.dumps(payload, separators=(",", ":")) if payload is not None else None
+        tok = self._ensure_token()
+        if not tok:
+            return None
+        data, status = self._request_hosts(method, path, body_str, tok)
+        if status in (401, 403, 503):
+            tok = self._ensure_token(force_refresh=True)
+            if tok:
+                data, status = self._request_hosts(method, path, body_str, tok)
+        return data if status == 200 else None
+
+_MOVIEBOX_CLIENT = MovieBoxDirectClient()
+
+def _clean_match_title(raw: str) -> str:
+    no_brackets = re.sub(r'\[[^\]]*\]|\([^)]*\)', '', raw or '')
+    return re.sub(r'[^a-zA-Z0-9]+', '', no_brackets).lower()
+
+def _is_url_reachable(url: str, hdrs: dict = None, timeout: float = 3.0) -> bool:
+    if not url or _is_moviebox_deprecation_url(url):
+        return False
+    try:
+        h = dict(hdrs or {})
+        h["Range"] = "bytes=0-1"
+        r = session.get(url, headers=h, stream=True, timeout=timeout)
+        ct = r.headers.get("Content-Type", "").lower()
+        ok = r.status_code in (200, 206) and "text/html" not in ct and "application/json" not in ct
+        r.close()
+        return ok
+    except Exception:
+        return False
+
+def get_moviebox_direct_streams(media_id: str, is_tv: bool = False, season: int = 1, episode: int = 1) -> dict:
+    try:
+        title, year = get_tmdb_metadata(media_id, is_tv)
+        if not title:
+            return {}
+        sres = _MOVIEBOX_CLIENT.req("POST", "/wefeed-mobile-bff/subject-api/search/v2", {
+            "keyword": title, "page": 1, "perPage": 12, "subjectType": 0
+        })
+        if not isinstance(sres, dict):
+            return {}
+        results = sres.get("results") or []
+        subjects = (results[0].get("subjects") if results and isinstance(results[0], dict) else None) or sres.get("list") or []
+        if not subjects:
+            return {}
+
+        target_clean = _clean_match_title(title)
+        expected_stype = 2 if is_tv else 1
+
+        # Score matching subjects (prefer exact title + matching type + matching year + Hindi dub availability)
+        candidates = []
+        for s in subjects:
+            st = s.get("subjectType") or s.get("stype") or 1
+            raw_t = s.get("title") or s.get("name") or ""
+            cleaned = _clean_match_title(raw_t)
+            if not cleaned:
+                continue
+            if cleaned != target_clean and target_clean not in cleaned:
+                continue
+            rel_year = (s.get("releaseDate") or s.get("year") or "")[:4]
+            score = 0
+            if cleaned == target_clean:
+                score += 10
+            if st == expected_stype:
+                score += 5
+            if year and rel_year == year:
+                score += 4
+            if "[hindi]" in raw_t.lower():
+                score += 1
+            candidates.append((score, s))
+        if not candidates:
+            return {}
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        best_subj = candidates[0][1]
+        primary_sid = str(best_subj.get("subjectId") or best_subj.get("id") or "")
+        if not primary_sid:
+            return {}
+
+        # Fetch details to check dubs & resourceDetectors
+        det = _MOVIEBOX_CLIENT.req("GET", f"/wefeed-mobile-bff/subject-api/get?subjectId={primary_sid}") or {}
+        dub_targets = []
+        seen_sids = set()
+
+        def _add_dub_target(sid_val, lang_label):
+            sid_s = str(sid_val or "")
+            if sid_s and sid_s not in seen_sids:
+                seen_sids.add(sid_s)
+                dub_targets.append((sid_s, lang_label))
+
+        raw_title_best = best_subj.get("title") or title
+        primary_lang_tag = "Hindi" if "[hindi]" in raw_title_best.lower() else "Original"
+        _add_dub_target(primary_sid, primary_lang_tag)
+
+        for d in (det.get("dubs") or []):
+            lan_name = (d.get("lanName") or d.get("language") or "").strip()
+            lan_code = (d.get("lanCode") or "").lower()
+            d_sid = d.get("subjectId") or d.get("id")
+            if d_sid and (lan_code == "hi" or "hindi" in lan_name.lower() or d.get("original")):
+                lbl = "Hindi Dub" if (lan_code == "hi" or "hindi" in lan_name.lower()) else (lan_name or "Original")
+                _add_dub_target(d_sid, lbl)
+
+        # Put Hindi Dub first if present, keep up to 2 dubs to stay fast
+        dub_targets.sort(key=lambda x: 0 if "hindi" in x[1].lower() else 1)
+        dub_targets = dub_targets[:2]
+
+        streams_out = []
+        captions_out = []
+        seen_urls = set()
+        se_num = season if is_tv else 0
+        ep_num = episode if is_tv else 0
+
+        for sid, lang_lbl in dub_targets:
+            if is_tv:
+                res_path = f"/wefeed-mobile-bff/subject-api/resource/v2?subjectId={sid}&page=1&perPage=20&all=0&startPosition=1&endPosition=1&pagerMode=2&resolution=0&se={se_num}&epFrom={ep_num}&epTo={ep_num}&isVip=true"
+                alt_path = f"/wefeed-mobile-bff/subject-api/resource?subjectId={sid}&se={se_num}&ep={ep_num}&page=1&perPage=20"
+            else:
+                res_path = f"/wefeed-mobile-bff/subject-api/resource/v2?subjectId={sid}&page=1&perPage=20&all=0&startPosition=1&endPosition=1&pagerMode=2&resolution=0&se=0&epFrom=0&epTo=0&isVip=true"
+                alt_path = f"/wefeed-mobile-bff/subject-api/resource?subjectId={sid}&page=1&perPage=20"
+
+            res_data = _MOVIEBOX_CLIENT.req("GET", res_path)
+            items = list((res_data or {}).get("list") or [])
+            if not any(it.get("resourceLink") or it.get("url") for it in items):
+                alt_data = _MOVIEBOX_CLIENT.req("GET", alt_path)
+                items.extend((alt_data or {}).get("list") or [])
+
+            # Also check detector direct downloadUrl from primary subject details
+            if sid == primary_sid:
+                for detector in (det.get("resourceDetectors") or []):
+                    for r_item in (detector.get("resolutionList") or []):
+                        items.append(r_item)
+                    dl_u = detector.get("downloadUrl")
+                    if dl_u and not _is_moviebox_deprecation_url(dl_u):
+                        items.append({
+                            "resourceLink": dl_u,
+                            "resolution": 480,
+                            "codecName": detector.get("codecName") or "hevc",
+                            "se": 0, "ep": 0,
+                        })
+
+            valid_items = []
+            for it in items:
+                if is_tv:
+                    it_se = int(it.get("se") or 0)
+                    it_ep = int(it.get("ep") or it.get("episode") or 0)
+                    if (it_se != se_num or it_ep != ep_num):
+                        continue
+                link = it.get("resourceLink") or it.get("url") or ""
+                if not link or not link.startswith("http") or _is_moviebox_deprecation_url(link):
+                    continue
+                base_link = link.split("?", 1)[0]
+                if base_link in seen_urls:
+                    continue
+                seen_urls.add(base_link)
+                res_num = int(it.get("resolution") or 480) if str(it.get("resolution") or "").isdigit() else 480
+                dur_val = float(it.get("duration") or 0)
+                valid_items.append((res_num, str(it.get("codecName") or "hevc").lower(), link, dur_val, it.get("resourceId")))
+
+            valid_items.sort(key=lambda x: x[0], reverse=True)
+            verified_top = False
+            for res_num, codec_name, link, dur_val, rid in valid_items[:3]:
+                probe_hdrs = {"Origin": "https://vidlink.pro"} if "hakunaymatata" in link else {"Referer": MOVIEBOX_STREAM_REFERER}
+                if not verified_top:
+                    if not _is_url_reachable(link, probe_hdrs):
+                        continue
+                    verified_top = True
+                streams_out.append({
+                    "url": link,
+                    "res": res_num,
+                    "codec": codec_name,
+                    "lang": lang_lbl,
+                    "duration": dur_val,
+                    "referer": "" if "hakunaymatata" in link else MOVIEBOX_STREAM_REFERER,
+                    "origin": "https://vidlink.pro" if "hakunaymatata" in link else "https://sportslive.wine",
+                })
+                if rid and not captions_out:
+                    cap_data = _MOVIEBOX_CLIENT.req("GET", f"/wefeed-mobile-bff/subject-api/get-ext-captions?subjectId={sid}&resourceId={rid}")
+                    for cap in ((cap_data or {}).get("extCaptions") or []):
+                        cu = cap.get("url") or ""
+                        if cu and "aa348f2541d13ffe" not in cu:
+                            captions_out.append({
+                                "id": str(cap.get("id") or hashlib.md5(cu.encode()).hexdigest()[:10]),
+                                "url": cu,
+                                "language": cap.get("lanName") or cap.get("lan") or "English",
+                            })
+
+        if streams_out:
+            return {"status": "success", "streams": streams_out, "captions": captions_out}
+    except Exception as e:
+        print(f"[WARN] MovieBox direct scrape notice: {e}")
+    return {}
+
+FOURKHDHUB_BASE_URL = os.getenv("MOVIEBOX_FOURKHDHUB_URL", "https://4khdhub.one/")
+FOURKHDHUB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+def _decode_greenmotors_payload(html: str) -> str:
+    m = re.search(r"s\(\s*['\"]o['\"]\s*,\s*['\"]([^'\"]+)['\"]", html)
+    if not m:
+        return ""
+    try:
+        s1 = base64.b64decode(m.group(1)).decode("utf-8")
+        s2 = base64.b64decode(s1).decode("utf-8")
+        rot = "".join(
+            chr((ord(c) - 97 + 13) % 26 + 97) if "a" <= c <= "z"
+            else chr((ord(c) - 65 + 13) % 26 + 65) if "A" <= c <= "Z"
+            else c
+            for c in s2
+        )
+        s4 = base64.b64decode(rot).decode("utf-8")
+        obj = json.loads(s4)
+        return base64.b64decode(obj["o"]).decode("utf-8")
+    except Exception:
+        return ""
+
+def _score_4khdhub_candidate(url: str, label: str) -> int:
+    val = f"{url} {label}".lower()
+    if any(k in val for k in ["r2.cloudflarestorage.com", "r2.dev", "fsl server", "fslv2", "googleusercontent.com", "googlevideo.com", "watch online"]):
+        return 0
+    if any(k in val for k in ["storage.googleapis.com", "hubcloud.cx/re/", "hubcloud.fans/re/"]):
+        return 1
+    if "pixeldrain" in val:
+        return 2
+    if any(k in val for k in ["pixel.hubcloud", "gpdl.", "workers.dev"]):
+        return 3
+    return 4
+
+def _resolve_hubcloud_mirror(drive_url: str) -> list:
+    cands = []
+    try:
+        r = session.get(drive_url, headers={"User-Agent": FOURKHDHUB_UA}, timeout=7)
+        if not r.ok:
+            return []
+        soup = BeautifulSoup(r.text, "html.parser")
+        dl = soup.select_one("a#download, a.btn-primary, a.btn-success, a[href*='/download/'], a[href*='gamerxyt.com'], a[href*='hubcloud.php']")
+        if not dl or not dl.get("href") or not dl["href"].startswith("https://"):
+            return []
+        rr = session.get(dl["href"], headers={"User-Agent": FOURKHDHUB_UA}, timeout=7)
+        if not rr.ok:
+            return []
+        rsoup = BeautifulSoup(rr.text, "html.parser")
+        seen = set()
+        for a in rsoup.select("a[href]"):
+            href = a.get("href") or ""
+            lbl = " ".join(a.get_text(" ", strip=True).split()) or "Direct"
+            if not href.startswith("https://"):
+                continue
+            low = href.lower()
+            if any(x in low for x in ["login.php", "logout", ".zip", "/drive/", "/tg/", "t.me/", "tinyurl", "google.com/search", "one.one.one.one", "snvhost", "hdhub4u"]):
+                continue
+            if "pages.dev" in low:
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+                if qs.get("u"):
+                    try:
+                        decoded = base64.b64decode(qs["u"][0]).decode("utf-8")
+                        if decoded.startswith("https://"):
+                            href = decoded
+                            lbl = "Watch Online"
+                    except Exception:
+                        pass
+            if "pixeldrain.dev/u/" in href or "pixeldrain.com/u/" in href:
+                pid = href.rstrip("/").split("/")[-1]
+                host = urllib.parse.urlparse(href).netloc
+                href = f"https://{host}/api/file/{pid}?download"
+            if href not in seen:
+                seen.add(href)
+                cands.append((_score_4khdhub_candidate(href, lbl), href, lbl))
+    except Exception:
+        pass
+    cands.sort(key=lambda x: x[0])
+    return cands
+
+def _resolve_4khdhub_mirror_url(mirror_url: str) -> list:
+    try:
+        if "greenmotors." in mirror_url or "greenmountmotors." in mirror_url:
+            r = session.get(mirror_url, headers={"User-Agent": FOURKHDHUB_UA}, timeout=7)
+            target = _decode_greenmotors_payload(r.text) if r.ok else ""
+            if not target:
+                return []
+            mirror_url = target
+        if "hubdrive." in mirror_url and "/file/" in mirror_url:
+            r = session.get(mirror_url, headers={"User-Agent": FOURKHDHUB_UA}, timeout=7)
+            if r.ok:
+                soup = BeautifulSoup(r.text, "html.parser")
+                for a in soup.select("a[href]"):
+                    h = a.get("href") or ""
+                    if "hubcloud." in h and "/drive/" in h:
+                        mirror_url = h
+                        break
+        if "hubcloud." in mirror_url and "/drive/" in mirror_url:
+            return _resolve_hubcloud_mirror(mirror_url)
+    except Exception:
+        pass
+    return []
+
+def get_4khdhub_direct_streams(media_id: str, is_tv: bool = False, season: int = 1, episode: int = 1) -> dict:
+    try:
+        title, year = get_tmdb_metadata(media_id, is_tv)
+        if not title:
+            return {}
+        sr = session.get(FOURKHDHUB_BASE_URL, params={"s": title}, headers={"User-Agent": FOURKHDHUB_UA}, timeout=8)
+        if not sr.ok:
+            return {}
+        soup = BeautifulSoup(sr.text, "html.parser")
+        target_clean = _clean_match_title(title)
+        best_href = None
+        best_score = -1
+        for card in soup.select("a.movie-card"):
+            href = card.get("href") or ""
+            is_series_card = "-series-" in href
+            if is_tv != is_series_card:
+                continue
+            ctitle_el = card.select_one(".movie-card-title")
+            cmeta_el = card.select_one(".movie-card-meta")
+            ctitle = ctitle_el.get_text(" ", strip=True) if ctitle_el else ""
+            cmeta = cmeta_el.get_text(" ", strip=True) if cmeta_el else ""
+            cleaned = _clean_match_title(ctitle)
+            if cleaned != target_clean and target_clean not in cleaned:
+                continue
+            sc = 10 if cleaned == target_clean else 5
+            if year and year in cmeta:
+                sc += 5
+            if sc > best_score:
+                best_score = sc
+                best_href = urllib.parse.urljoin(FOURKHDHUB_BASE_URL, href)
+        if not best_href:
+            return {}
+
+        pr = session.get(best_href, headers={"User-Agent": FOURKHDHUB_UA}, timeout=8)
+        if not pr.ok:
+            return {}
+        psoup = BeautifulSoup(pr.text, "html.parser")
+        items = psoup.select("#episodes .episode-download-item") if is_tv else psoup.select(".download-item")
+        releases = []
+        for item in items:
+            ft_el = item.select_one(".episode-file-title" if is_tv else ".file-title")
+            fname = ft_el.get_text(" ", strip=True) if ft_el else ""
+            low_f = fname.lower()
+            if not fname or low_f.endswith(".zip") or "complete season" in low_f:
+                continue
+            if is_tv:
+                m_se = re.search(r"S(\d+)E(\d+)", fname, re.IGNORECASE)
+                if not m_se or int(m_se.group(1)) != season or int(m_se.group(2)) != episode:
+                    continue
+            links = [a.get("href") for a in item.select("a[href]") if (a.get("href") or "").startswith("https://") and "logout" not in a.get("href", "")]
+            if not links:
+                continue
+            res_num = 2160 if ("2160" in low_f or "4k" in low_f) else (1080 if "1080" in low_f else (720 if "720" in low_f else 480))
+            has_hindi = "hindi" in low_f or "hin" in low_f
+            # Prefer 1080p over 2160p REMUX for smoother web HLS transcoding, and prefer Hindi audio releases
+            prio = (0 if has_hindi else 10) + (0 if res_num == 1080 else (1 if res_num == 720 else 2))
+            releases.append((prio, res_num, fname, links))
+
+        if not releases:
+            return {}
+        releases.sort(key=lambda x: x[0])
+
+        streams_out = []
+        seen_urls = set()
+        for _, res_num, fname, links in releases[:4]:
+            # Prefer HubCloud/GreenMotors links first
+            hub_links = [l for l in links if "greenmotors" in l or "hubcloud" in l][:1] or links[:1]
+            cands = _resolve_4khdhub_mirror_url(hub_links[0])
+            for _, cand_url, cand_lbl in cands[:4]:
+                if cand_url in seen_urls:
+                    continue
+                if _is_url_reachable(cand_url, {"User-Agent": FOURKHDHUB_UA, "Referer": FOURKHDHUB_BASE_URL.rstrip("/")}, timeout=3.5):
+                    seen_urls.add(cand_url)
+                    streams_out.append({
+                        "url": cand_url,
+                        "res": res_num,
+                        "label": f"{res_num}p {cand_lbl} ({'Hindi/' if 'hindi' in fname.lower() else ''}MKV->HLS)",
+                        "filename": fname,
+                        "referer": FOURKHDHUB_BASE_URL,
+                        "origin": FOURKHDHUB_BASE_URL.rstrip("/"),
+                    })
+                    break
+            if len(streams_out) >= 2:
+                break
+
+        if streams_out:
+            return {"status": "success", "streams": streams_out}
+    except Exception as e:
+        print(f"[WARN] 4KHDHub direct scrape notice: {e}")
+    return {}
+
+# ==========================================
+# 3C. Universal VOD-to-HLS Probe & URL Builder
+# ==========================================
+_VOD_PROBE_CACHE = {}
+
+def _build_ffmpeg_headers_arg(headers: dict) -> str:
+    if not headers:
+        return ""
+    return "".join(f"{k}: {v}\r\n" for k, v in headers.items() if v)
+
+def probe_vod_media(stream_url: str, referer: str = None, origin: str = None, hint_dur: float = 0.0) -> dict:
+    now = time.time()
+    cached = _VOD_PROBE_CACHE.get(stream_url)
+    if cached and (now - cached.get("_ts", 0) < 1800):
+        return cached
+    info = {
+        "duration": float(hint_dur) if hint_dur and float(hint_dur) > 0 else 7200.0,
+        "vcodec": "unknown",
+        "pix_fmt": "",
+        "audio_streams": [{"idx": 0, "codec": "unknown", "channels": 2, "lang": "und", "title": ""}],
+        "_ts": now,
+    }
+    try:
+        ffprobe_bin = r"C:\ffmpeg\bin\ffprobe.exe" if os.path.exists(r"C:\ffmpeg\bin\ffprobe.exe") else "ffprobe"
+        hdrs = get_upstream_headers(stream_url, referer, origin)
+        hdrs_str = _build_ffmpeg_headers_arg(hdrs)
+        cmd = [ffprobe_bin, "-v", "error"]
+        if hdrs_str:
+            cmd += ["-headers", hdrs_str]
+        cmd += ["-show_entries", "format=duration:stream=index,codec_type,codec_name,pix_fmt,channels:stream_tags=language,title", "-of", "json", stream_url]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        if proc.returncode == 0 and proc.stdout.strip():
+            data = json.loads(proc.stdout)
+            fmt_dur = float((data.get("format") or {}).get("duration") or 0)
+            if fmt_dur > 0:
+                info["duration"] = fmt_dur
+            a_streams = []
+            a_pos = 0
+            for st in (data.get("streams") or []):
+                st_type = st.get("codec_type")
+                if st_type == "video" and info["vcodec"] == "unknown":
+                    info["vcodec"] = (st.get("codec_name") or "unknown").lower()
+                    info["pix_fmt"] = (st.get("pix_fmt") or "").lower()
+                elif st_type == "audio":
+                    tags = st.get("tags") or {}
+                    a_streams.append({
+                        "idx": a_pos,
+                        "codec": (st.get("codec_name") or "unknown").lower(),
+                        "channels": int(st.get("channels") or 2),
+                        "lang": (tags.get("language") or "und").lower(),
+                        "title": (tags.get("title") or "").lower(),
+                    })
+                    a_pos += 1
+            if a_streams:
+                info["audio_streams"] = a_streams
+    except Exception as e:
+        print(f"[WARN] ffprobe VOD notice: {e}")
+    _VOD_PROBE_CACHE[stream_url] = info
+    return info
+
+def make_vod_hls_url(base_server: str, raw_url: str, referer: str = "", origin: str = "", dur: float = 0.0, aidx: int = -1) -> str:
+    u = f"{base_server}/proxy/vod.m3u8?url={urllib.parse.quote(raw_url)}"
+    if referer:
+        u += f"&referer={urllib.parse.quote(referer)}"
+    if origin:
+        u += f"&origin={urllib.parse.quote(origin)}"
+    if dur and float(dur) > 0:
+        u += f"&dur={int(float(dur))}"
+    if aidx >= 0:
+        u += f"&aidx={aidx}"
+    return u
+
 def build_sources_tracks_servers(stream: dict, base_server: str, media_type: str, media_id: str, season: int = 1, episode: int = 1):
     sources = []
     tracks = []
     servers = []
     total_dur = 7200.0
 
-    # 1. Native Direct Streams (100% Native HTML5 Video - Zero Iframes)
+    # 1. Native Direct Streams (100% Native HTML5 Video & HLS - Zero Iframes)
     servers = [
-        {"id": "1", "name": "⚡ Server 1: Ultra HD Direct (MP4 / Fast Proxy)", "type": "native"},
-        {"id": "2", "name": "🌐 Server 2: Mirror HLS Direct (Scraped Stream)", "type": "native"},
-        {"id": "3", "name": "🎧 Server 3: Multi-Audio / Hindi Dubbed (Nova & ScreenScape)", "type": "native"}
+        {"id": "1", "name": "⚡ Server 1: Ultra HD Direct (VidLink HLS / MP4)", "type": "native"},
+        {"id": "2", "name": "🌐 Server 2: Mirror HLS Direct (VidSrc)", "type": "native"},
+        {"id": "3", "name": "🎧 Server 3: Multi-Audio / Hindi Dubbed (NetMirror & Nova)", "type": "native"},
+        {"id": "4", "name": "🎬 Server 4: MovieBox HLS (Direct + Hindi Dub)", "type": "native"},
+        {"id": "5", "name": "💎 Server 5: 4KHDHub HLS (Multi-Audio / MKV->HLS)", "type": "native"}
     ]
-    if not stream:
-        # Allow fallback Server 2 and Server 3 even if Server 1 had no stream
-        pass
+    is_tv = (media_type == "tv")
 
-    # 2. Subtitles with Indian Languages
-    captions = stream.get("captions", [])
+    # Launch fallback & direct providers concurrently so response latency stays fast
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+        fut_vidsrc = executor.submit(get_vidsrc_direct_stream, media_id, is_tv, season, episode)
+        fut_multi = executor.submit(get_multiaudio_hindi_stream, media_id, is_tv, season, episode)
+        fut_moviebox = executor.submit(get_moviebox_direct_streams, media_id, is_tv, season, episode)
+        fut_4khdhub = executor.submit(get_4khdhub_direct_streams, media_id, is_tv, season, episode)
+
+        try:
+            m_data = fut_vidsrc.result(timeout=12)
+        except Exception:
+            m_data = {}
+        try:
+            multi_data = fut_multi.result(timeout=12)
+        except Exception:
+            multi_data = {}
+        try:
+            mb_data = fut_moviebox.result(timeout=14)
+        except Exception:
+            mb_data = {}
+        try:
+            hub_data = fut_4khdhub.result(timeout=16)
+        except Exception:
+            hub_data = {}
+
+    # 2. Subtitles with Indian Languages (merge MovieBox captions if primary has none)
+    captions = list(stream.get("captions") or [])
+    if not captions and mb_data.get("captions"):
+        captions = mb_data["captions"]
     sub_objs = build_all_subtitles(captions, base_server)
     for s in sub_objs:
         tracks.append({
@@ -857,7 +1510,7 @@ def build_sources_tracks_servers(stream: dict, base_server: str, media_type: str
             "default": s["default"]
         })
 
-    # 3. HLS Playlist
+    # 3. Primary VidLink HLS Playlist
     if stream.get("type") == "hls" or stream.get("playlist"):
         playlist_url = stream.get("playlist") or stream.get("qualities", {}).get("auto", {}).get("url")
         hdrs = stream.get("headers") or {}
@@ -871,10 +1524,11 @@ def build_sources_tracks_servers(stream: dict, base_server: str, media_type: str
             "src": proxy_m3u8,
             "type": "application/x-mpegURL",
             "label": "Auto HLS",
-            "codec": "h264"
+            "codec": "h264",
+            "server": "1"
         })
 
-    # 4. Direct MP4 Qualities
+    # 4. Primary VidLink Direct Qualities -> HLS streamable for HEVC/desktop codecs, MP4/HLS for H.264
     elif stream.get("qualities"):
         quals = stream["qualities"]
         sorted_keys = sorted(quals.keys(), key=lambda x: int(x) if x.isdigit() else 0, reverse=True)
@@ -884,22 +1538,11 @@ def build_sources_tracks_servers(stream: dict, base_server: str, media_type: str
         top_ref = top_hdrs.get("referer") or top_hdrs.get("Referer") or ""
         top_orig = top_hdrs.get("origin") or top_hdrs.get("Origin") or ""
 
-        # Validate that the direct MP4 URL actually resolves & serves video (skip dead hosts like fzmovies.cms)
         mp4_reachable = False
         if "fzmovies." not in top_raw_url:
-            try:
-                chk_hdrs = get_upstream_headers(top_raw_url, top_ref, top_orig)
-                chk_hdrs["Range"] = "bytes=0-1"
-                chk_r = session.get(top_raw_url, headers=chk_hdrs, stream=True, timeout=3)
-                ct = chk_r.headers.get("Content-Type", "").lower()
-                if chk_r.status_code in (200, 206) and "text/html" not in ct:
-                    mp4_reachable = True
-                chk_r.close()
-            except Exception as chk_e:
-                print(f"[WARN] Skipping unreachable direct MP4 quality URL ({top_raw_url[:60]}): {chk_e}")
+            mp4_reachable = _is_url_reachable(top_raw_url, get_upstream_headers(top_raw_url, top_ref, top_orig), timeout=3.0)
 
         if mp4_reachable:
-            # Probe exact duration once
             total_dur = get_media_duration(f"{base_server}/proxy/segment?url={urllib.parse.quote(top_raw_url)}", media_id)
 
             for q in sorted_keys:
@@ -910,42 +1553,35 @@ def build_sources_tracks_servers(stream: dict, base_server: str, media_type: str
                 ref = hdrs.get("referer") or hdrs.get("Referer") or ""
                 orig = hdrs.get("origin") or hdrs.get("Origin") or ""
 
-                enc_url = urllib.parse.quote(raw_url)
-                proxy_url = f"{base_server}/proxy/segment?url={enc_url}"
-                if ref:
-                    proxy_url += f"&referer={urllib.parse.quote(ref)}"
-                if orig:
-                    proxy_url += f"&origin={urllib.parse.quote(orig)}"
-
-                label_extra = f" ({codec_name.upper()})" if codec_name in ["hevc", "h265"] else ""
-                sources.append({
-                    "src": proxy_url,
-                    "type": "video/mp4",
-                    "label": f"{q}p HD{label_extra}",
-                    "res": int(q) if q.isdigit() else 720,
-                    "codec": codec_name
-                })
-
-                # If 1080p and HEVC, provide Universal H.264
-                if q == sorted_keys[0] and codec_name in ["hevc", "h265"]:
-                    h264_url = f"{base_server}/proxy/h264?url={enc_url}"
-                    if ref:
-                        h264_url += f"&referer={urllib.parse.quote(ref)}"
-                    if orig:
-                        h264_url += f"&origin={urllib.parse.quote(orig)}"
+                # Convert HEVC/desktop codecs into HLS streamable H.264/AAC; keep native H.264 MP4 fast proxy too
+                if codec_name in ["hevc", "h265", "av1", "vp9"]:
+                    vod_hls = make_vod_hls_url(base_server, raw_url, ref, orig, dur=total_dur)
                     sources.append({
-                        "src": h264_url,
-                        "type": "video/mp4",
-                        "label": f"{q}p (Universal H.264 - Fast Scrubbing)",
+                        "src": vod_hls,
+                        "type": "application/x-mpegURL",
+                        "label": f"{q}p HLS (Browser H.264 Stream)",
                         "res": int(q) if q.isdigit() else 720,
                         "codec": "h264",
-                        "isTranscode": True
+                        "server": "1"
+                    })
+                else:
+                    enc_url = urllib.parse.quote(raw_url)
+                    proxy_url = f"{base_server}/proxy/segment?url={enc_url}"
+                    if ref:
+                        proxy_url += f"&referer={urllib.parse.quote(ref)}"
+                    if orig:
+                        proxy_url += f"&origin={urllib.parse.quote(orig)}"
+                    sources.append({
+                        "src": proxy_url,
+                        "type": "video/mp4",
+                        "label": f"{q}p HD",
+                        "res": int(q) if q.isdigit() else 720,
+                        "codec": codec_name,
+                        "server": "1"
                     })
 
-    
-        # 5. Attach Scraped Direct Mirror Stream (Zero Iframes)
+    # 5. Server 2: VidSrc Direct Mirror HLS (Zero Iframes)
     try:
-        m_data = get_vidsrc_direct_stream(media_id, is_tv=(media_type == "tv"), season=season, episode=episode)
         if m_data and m_data.get("stream_url"):
             m_url = m_data["stream_url"]
             enc_m = urllib.parse.quote(m_url)
@@ -955,19 +1591,19 @@ def build_sources_tracks_servers(stream: dict, base_server: str, media_type: str
                 "type": "application/x-mpegURL",
                 "label": "Mirror HLS (Direct Scraped Stream)",
                 "codec": "h264",
-                "isMirror": True
+                "isMirror": True,
+                "server": "2"
             })
     except Exception as e:
         print(f"[WARN] Mirror stream scrape notice: {e}")
 
-    # 6. Attach Server 3: Multi-Audio / Hindi Dubbed (Nova & ScreenScape)
+    # 6. Server 3: Multi-Audio / Hindi Dubbed (NetMirror, Nova & ScreenScape)
     try:
-        multi_data = get_multiaudio_hindi_stream(media_id, is_tv=(media_type == "tv"), season=season, episode=episode)
         if multi_data and multi_data.get("stream_url"):
             s_url = multi_data["stream_url"]
             enc_s = urllib.parse.quote(s_url)
-            ref_param = urllib.parse.quote(multi_data.get("referer", "https://novahd.cc/"))
-            orig_param = urllib.parse.quote(multi_data.get("origin", "https://novahd.cc"))
+            ref_param = urllib.parse.quote(multi_data.get("referer", "https://net89.cc/"))
+            orig_param = urllib.parse.quote(multi_data.get("origin", "https://net89.cc"))
             p_multiaudio = f"{base_server}/proxy/m3u8?url={enc_s}&referer={ref_param}&origin={orig_param}"
             sources.append({
                 "src": p_multiaudio,
@@ -979,6 +1615,53 @@ def build_sources_tracks_servers(stream: dict, base_server: str, media_type: str
             })
     except Exception as e:
         print(f"[WARN] Multi-Audio Server 3 scrape notice: {e}")
+
+    # 7. Server 4: MovieBox Direct (Converted to HLS Streamable H.264/AAC)
+    try:
+        for mb_s in (mb_data.get("streams") or []):
+            dur_s = mb_s.get("duration") or 0
+            if dur_s > 0 and total_dur == 7200.0:
+                total_dur = float(dur_s)
+            mb_hls = make_vod_hls_url(
+                base_server,
+                mb_s["url"],
+                referer=mb_s.get("referer", MOVIEBOX_STREAM_REFERER),
+                origin=mb_s.get("origin", "https://sportslive.wine"),
+                dur=dur_s,
+            )
+            sources.append({
+                "src": mb_hls,
+                "type": "application/x-mpegURL",
+                "label": f"🎬 MovieBox {mb_s['res']}p HLS ({mb_s['lang']})",
+                "res": mb_s["res"],
+                "codec": "h264",
+                "isMovieBox": True,
+                "isMultiAudio": ("hindi" in mb_s["lang"].lower()),
+                "server": "4"
+            })
+    except Exception as e:
+        print(f"[WARN] MovieBox Server 4 build notice: {e}")
+
+    # 8. Server 5: 4KHDHub Direct (MKV/HEVC/DDP5.1 Converted to HLS Streamable H.264/AAC)
+    try:
+        for h_s in (hub_data.get("streams") or []):
+            hub_hls = make_vod_hls_url(
+                base_server,
+                h_s["url"],
+                referer=h_s.get("referer", FOURKHDHUB_BASE_URL),
+                origin=h_s.get("origin", FOURKHDHUB_BASE_URL.rstrip("/")),
+            )
+            sources.append({
+                "src": hub_hls,
+                "type": "application/x-mpegURL",
+                "label": f"💎 4KHDHub {h_s['label']}",
+                "res": h_s["res"],
+                "codec": "h264",
+                "is4KHDHub": True,
+                "server": "5"
+            })
+    except Exception as e:
+        print(f"[WARN] 4KHDHub Server 5 build notice: {e}")
 
     return sources, tracks, servers, total_dur
 
@@ -1028,6 +1711,14 @@ async def api_debug(movie_id: str):
         res["vidlink"] = await get_movie(movie_id)
     except Exception as e:
         res["vidlink_error"] = str(e)
+    try:
+        res["moviebox"] = get_moviebox_direct_streams(movie_id)
+    except Exception as e:
+        res["moviebox_error"] = str(e)
+    try:
+        res["fourkhdhub"] = get_4khdhub_direct_streams(movie_id)
+    except Exception as e:
+        res["fourkhdhub_error"] = str(e)
     return res
 
 @app.get("/api/source/{movie_id}")
@@ -1246,9 +1937,9 @@ async def proxy_m3u8(request: Request, url: str, referer: str = None, origin: st
                 headers={"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "*"}
             )
 
-        stream_url = urllib.parse.unquote(url) if "%" in url else url
-        ref = urllib.parse.unquote(referer) if (referer and "%" in referer) else referer
-        orig = urllib.parse.unquote(origin) if (origin and "%" in origin) else origin
+        stream_url = _clean_proxy_param(url)
+        ref = _clean_proxy_param(referer)
+        orig = _clean_proxy_param(origin)
         headers = get_upstream_headers(stream_url, ref, orig)
         
         try:
@@ -1313,9 +2004,9 @@ async def proxy_m3u8(request: Request, url: str, referer: str = None, origin: st
 @app.api_route("/proxy/segment", methods=["GET", "HEAD"])
 async def proxy_segment(request: Request, url: str, referer: str = None, origin: str = None):
     try:
-        segment_url = urllib.parse.unquote(url) if "%" in url else url
-        ref = urllib.parse.unquote(referer) if (referer and "%" in referer) else referer
-        orig = urllib.parse.unquote(origin) if (origin and "%" in origin) else origin
+        segment_url = _clean_proxy_param(url)
+        ref = _clean_proxy_param(referer)
+        orig = _clean_proxy_param(origin)
         headers = get_upstream_headers(segment_url, ref, orig)
         
         client_range = request.headers.get("Range")
@@ -1378,9 +2069,9 @@ async def proxy_segment(request: Request, url: str, referer: str = None, origin:
 @app.api_route("/proxy/h264", methods=["GET", "HEAD"])
 async def proxy_h264(request: Request, url: str, referer: str = None, origin: str = None, ss: float = 0.0):
     try:
-        segment_url = urllib.parse.unquote(url) if "%" in url else url
-        ref = urllib.parse.unquote(referer) if (referer and "%" in referer) else referer
-        orig = urllib.parse.unquote(origin) if (origin and "%" in origin) else origin
+        segment_url = _clean_proxy_param(url)
+        ref = _clean_proxy_param(referer)
+        orig = _clean_proxy_param(origin)
 
         if request.method == "HEAD":
             return Response(
@@ -1452,6 +2143,154 @@ async def proxy_h264(request: Request, url: str, referer: str = None, origin: st
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"H264 transcode error: {e}")
+
+# Universal On-Demand VOD-to-HLS Playlist & Segment Transcoder (H.264 + AAC MPEG-TS)
+@app.api_route("/proxy/vod.m3u8", methods=["GET", "HEAD"])
+async def proxy_vod_m3u8(request: Request, url: str, referer: str = None, origin: str = None, dur: float = 0.0, aidx: int = -1):
+    try:
+        if request.method == "HEAD":
+            return Response(
+                status_code=200,
+                media_type="application/vnd.apple.mpegurl",
+                headers={"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "*"}
+            )
+        stream_url = _clean_proxy_param(url)
+        ref = _clean_proxy_param(referer)
+        orig = _clean_proxy_param(origin)
+
+        info = await asyncio.to_thread(probe_vod_media, stream_url, ref, orig, dur)
+        total_dur = max(10.0, float(info.get("duration") or dur or 7200.0))
+        vcodec = info.get("vcodec") or "unknown"
+        pix_fmt = info.get("pix_fmt") or ""
+        a_streams = info.get("audio_streams") or [{"idx": 0, "codec": "unknown", "channels": 2, "lang": "und", "title": ""}]
+
+        # Choose Hindi track automatically if aidx not explicitly requested, else 0
+        chosen_a = a_streams[0]
+        if aidx >= 0 and aidx < len(a_streams):
+            chosen_a = a_streams[aidx]
+        else:
+            for st in a_streams:
+                if "hin" in st.get("lang", "") or "hindi" in st.get("title", ""):
+                    chosen_a = st
+                    break
+
+        seg_len = 10.0
+        enc_u = urllib.parse.quote(stream_url)
+        extra = f"&vcodec={urllib.parse.quote(vcodec)}&pix_fmt={urllib.parse.quote(pix_fmt)}&acodec={urllib.parse.quote(chosen_a['codec'])}&ach={chosen_a['channels']}&aidx={chosen_a['idx']}"
+        if ref:
+            extra += f"&referer={urllib.parse.quote(ref)}"
+        if orig:
+            extra += f"&origin={urllib.parse.quote(orig)}"
+
+        lines = [
+            "#EXTM3U",
+            "#EXT-X-VERSION:3",
+            f"#EXT-X-TARGETDURATION:{int(math.ceil(seg_len))}",
+            "#EXT-X-MEDIA-SEQUENCE:0",
+            "#EXT-X-PLAYLIST-TYPE:VOD",
+        ]
+        t = 0.0
+        while t < total_dur:
+            chunk_d = min(seg_len, total_dur - t)
+            if chunk_d < 0.25 and lines[-1].startswith("/proxy/vod_seg.ts"):
+                break
+            lines.append(f"#EXTINF:{chunk_d:.3f},")
+            lines.append(f"/proxy/vod_seg.ts?url={enc_u}&start={t:.3f}&dur={chunk_d:.3f}{extra}")
+            t += seg_len
+        lines.append("#EXT-X-ENDLIST")
+
+        return Response(
+            content="\n".join(lines) + "\n",
+            media_type="application/vnd.apple.mpegurl",
+            headers={"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "*", "Cache-Control": "no-cache"}
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"VOD m3u8 error: {e}")
+
+def _render_vod_ts_segment(stream_url: str, start: float, dur: float, vcodec: str, pix_fmt: str, acodec: str, ach: int, aidx: int, ref: str = None, orig: str = None) -> bytes:
+    ffmpeg_bin = r"C:\ffmpeg\bin\ffmpeg.exe" if os.path.exists(r"C:\ffmpeg\bin\ffmpeg.exe") else "ffmpeg"
+    hdrs = get_upstream_headers(stream_url, ref, orig)
+    hdrs_str = _build_ffmpeg_headers_arg(hdrs)
+
+    cmd = [ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error"]
+    if hdrs_str:
+        cmd += ["-headers", hdrs_str]
+    cmd += [
+        "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "4",
+        "-ss", f"{max(0.0, float(start)):.3f}",
+        "-i", stream_url,
+        "-t", f"{max(0.5, min(20.0, float(dur))):.3f}",
+        "-map", "0:v:0",
+        "-map", f"0:a:{max(0, int(aidx))}?",
+    ]
+
+    if vcodec == "h264" and pix_fmt in ("yuv420p", "yuvj420p", ""):
+        cmd += ["-c:v", "copy", "-bsf:v", "h264_mp4toannexb"]
+    else:
+        cmd += [
+            "-vf", "scale='min(1280,iw)':-2",
+            "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+            "-pix_fmt", "yuv420p", "-profile:v", "main", "-level", "4.1",
+            "-crf", "23", "-maxrate", "3500k", "-bufsize", "7000k", "-g", "48", "-sc_threshold", "0"
+        ]
+
+    if acodec == "aac" and int(ach) <= 2:
+        cmd += ["-c:a", "copy"]
+    else:
+        cmd += ["-c:a", "aac", "-ac", "2", "-b:a", "128k", "-ar", "48000"]
+
+    cmd += [
+        "-output_ts_offset", f"{max(0.0, float(start)):.3f}",
+        "-muxdelay", "0",
+        "-f", "mpegts",
+        "pipe:1"
+    ]
+    proc = subprocess.run(cmd, capture_output=True, timeout=45)
+    if proc.returncode != 0 or not proc.stdout:
+        err_msg = (proc.stderr or b"").decode("utf-8", errors="ignore")[:300]
+        raise RuntimeError(f"ffmpeg failed ({proc.returncode}): {err_msg}")
+    return proc.stdout
+
+@app.api_route("/proxy/vod_seg.ts", methods=["GET", "HEAD"])
+async def proxy_vod_segment(
+    request: Request,
+    url: str,
+    start: float = 0.0,
+    dur: float = 10.0,
+    vcodec: str = "unknown",
+    pix_fmt: str = "",
+    acodec: str = "unknown",
+    ach: int = 2,
+    aidx: int = 0,
+    referer: str = None,
+    origin: str = None,
+):
+    try:
+        if request.method == "HEAD":
+            return Response(
+                status_code=200,
+                media_type="video/mp2t",
+                headers={"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "*"}
+            )
+        stream_url = _clean_proxy_param(url)
+        ref = _clean_proxy_param(referer)
+        orig = _clean_proxy_param(origin)
+
+        ts_bytes = await asyncio.to_thread(
+            _render_vod_ts_segment, stream_url, start, dur, vcodec, pix_fmt, acodec, ach, aidx, ref, orig
+        )
+        return Response(
+            content=ts_bytes,
+            media_type="video/mp2t",
+            headers={
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Headers": "*",
+                "Content-Length": str(len(ts_bytes)),
+                "Cache-Control": "public, max-age=300"
+            }
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"VOD segment error: {e}")
 
 # ==========================================
 # 6. Standalone Embeddable Player (With Controllable Scrubber & Indian Languages)
@@ -1795,9 +2634,11 @@ EMBED_HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="ctrl-group">
           <!-- Server Switcher (Native HD vs Hindi Dubbed) -->
           <select id="serverSelect" class="player-select" onchange="switchServer(this.value)" title="Stream Source">
-            <option value="1">⚡ Server 1: Ultra HD Direct (MP4 / Fast Proxy)</option>
-            <option value="2">🌐 Server 2: Mirror HLS Direct (Scraped Stream)</option>
-            <option value="3">🎧 Server 3: Multi-Audio / Hindi Dubbed (Nova & ScreenScape)</option>
+            <option value="1">⚡ Server 1: Ultra HD Direct (VidLink HLS / MP4)</option>
+            <option value="2">🌐 Server 2: Mirror HLS Direct (VidSrc)</option>
+            <option value="3">🎧 Server 3: Multi-Audio / Hindi Dubbed (NetMirror & Nova)</option>
+            <option value="4">🎬 Server 4: MovieBox HLS (Direct + Hindi Dub)</option>
+            <option value="5">💎 Server 5: 4KHDHub HLS (Multi-Audio / MKV->HLS)</option>
           </select>
           <select id="audioSelect" class="player-select" onchange="onAudioChange(this.value)" title="Audio Track" style="display: none;"></select>
           <select id="qualitySelect" class="player-select" onchange="onQualityChange(this.value)" title="Quality">
@@ -2188,23 +3029,37 @@ EMBED_HTML_TEMPLATE = """<!DOCTYPE html>
       }
     }
 
-        function switchServer(serverNum) {
-      if (serverNum === "3") {
-        const multiIdx = currentSources.findIndex(s => s.server === "3" || s.isMultiAudio || (s.label && s.label.includes("Multi-Audio")));
+    function switchServer(serverNum) {
+      if (serverNum === "5") {
+        const hubIdx = currentSources.findIndex(s => s.server === "5" || s.is4KHDHub || (s.label && s.label.includes("4KHDHub")));
+        if (hubIdx !== -1) {
+          playSource(hubIdx);
+        } else {
+          showError("4KHDHub HLS stream is not available for this specific title.");
+        }
+      } else if (serverNum === "4") {
+        const mbIdx = currentSources.findIndex(s => s.server === "4" || s.isMovieBox || (s.label && s.label.includes("MovieBox")));
+        if (mbIdx !== -1) {
+          playSource(mbIdx);
+        } else {
+          showError("MovieBox HLS stream is not available for this specific title.");
+        }
+      } else if (serverNum === "3") {
+        const multiIdx = currentSources.findIndex(s => s.server === "3" || (s.isMultiAudio && !s.isMovieBox) || (s.label && s.label.includes("Multi-Audio")));
         if (multiIdx !== -1) {
           playSource(multiIdx);
         } else {
           showError("Multi-Audio / Hindi stream is not available for this specific title.");
         }
       } else if (serverNum === "2") {
-        const mirrorIdx = currentSources.findIndex(s => s.isMirror || (s.label && s.label.includes("Mirror")));
+        const mirrorIdx = currentSources.findIndex(s => s.server === "2" || s.isMirror || (s.label && s.label.includes("Mirror")));
         if (mirrorIdx !== -1) {
           playSource(mirrorIdx);
         } else if (currentSources.length > 1) {
           playSource(1);
         }
       } else {
-        const primIdx = currentSources.findIndex(s => !s.isMirror && !s.isMultiAudio && s.server !== "3");
+        const primIdx = currentSources.findIndex(s => s.server === "1" || (!s.isMirror && !s.isMultiAudio && !s.isMovieBox && !s.is4KHDHub && s.server !== "3" && s.server !== "4" && s.server !== "5"));
         if (primIdx !== -1) {
           playSource(primIdx);
         } else {
@@ -2269,7 +3124,7 @@ EMBED_HTML_TEMPLATE = """<!DOCTYPE html>
 
       showBuffering(true);
       if (source.type === 'application/x-mpegURL' && Hls.isSupported()) {
-        hlsInstance = new Hls({ debug: false, enableWorker: true });
+        hlsInstance = new Hls({ debug: false, enableWorker: true, manifestLoadingTimeOut: 30000, fragLoadingTimeOut: 45000, fragLoadingMaxRetry: 4 });
         hlsInstance.loadSource(source.src);
         hlsInstance.attachMedia(video);
         hlsInstance.on(Hls.Events.AUDIO_TRACKS_UPDATED, function(event, data) {
@@ -2928,9 +3783,11 @@ PLAYER_HTML_TEMPLATE = """<!DOCTYPE html>
             <!-- Right: Server, Quality, Captions, Fullscreen -->
             <div class="ctrl-group">
               <select id="serverSelect" class="player-select" onchange="switchServer(this.value)" title="Stream Source">
-            <option value="1">⚡ Server 1: Ultra HD Direct (MP4 / Fast Proxy)</option>
-            <option value="2">🌐 Server 2: Mirror HLS Direct (Scraped Stream)</option>
-            <option value="3">🎧 Server 3: Multi-Audio / Hindi Dubbed (Nova & ScreenScape)</option>
+            <option value="1">⚡ Server 1: Ultra HD Direct (VidLink HLS / MP4)</option>
+            <option value="2">🌐 Server 2: Mirror HLS Direct (VidSrc)</option>
+            <option value="3">🎧 Server 3: Multi-Audio / Hindi Dubbed (NetMirror & Nova)</option>
+            <option value="4">🎬 Server 4: MovieBox HLS (Direct + Hindi Dub)</option>
+            <option value="5">💎 Server 5: 4KHDHub HLS (Multi-Audio / MKV->HLS)</option>
           </select>
           <select id="audioSelect" class="player-select" onchange="onAudioChange(this.value)" title="Audio Track" style="display: none;"></select>
               <select id="qualitySelect" class="player-select" onchange="onQualityChange(this.value)" title="Quality">
@@ -2954,9 +3811,11 @@ PLAYER_HTML_TEMPLATE = """<!DOCTYPE html>
       <div class="select-group">
         <span style="font-size: 0.88rem; color: var(--text-muted); font-weight: 600;">Server / Audio:</span>
         <select id="serverSelect2" class="quality-select" onchange="switchServer(this.value)">
-          <option value="1">⚡ Server 1: Ultra HD Direct (MP4 / Fast Proxy)</option>
-          <option value="2">🌐 Server 2: Mirror HLS Direct (Scraped Stream)</option>
-          <option value="3">🎧 Server 3: Multi-Audio / Hindi Dubbed (Nova & ScreenScape)</option>
+          <option value="1">⚡ Server 1: Ultra HD Direct (VidLink HLS / MP4)</option>
+          <option value="2">🌐 Server 2: Mirror HLS Direct (VidSrc)</option>
+          <option value="3">🎧 Server 3: Multi-Audio / Hindi Dubbed (NetMirror & Nova)</option>
+          <option value="4">🎬 Server 4: MovieBox HLS (Direct + Hindi Dub)</option>
+          <option value="5">💎 Server 5: 4KHDHub HLS (Multi-Audio / MKV->HLS)</option>
         </select>
       </div>
 
@@ -3485,16 +4344,15 @@ PLAYER_HTML_TEMPLATE = """<!DOCTYPE html>
       if (typeof qualitySelect2 !== 'undefined' && qualitySelect2) qualitySelect2.value = index;
       baseOffset = 0;
       if (typeof serverSelect !== 'undefined' && serverSelect) {
-        if (source.server === '3' || source.isMultiAudio || (source.label && source.label.includes('Multi-Audio'))) {
-          serverSelect.value = '3';
-          if (typeof serverSelect2 !== 'undefined' && serverSelect2) serverSelect2.value = '3';
-        } else if (source.isMirror || (source.label && source.label.includes('Mirror'))) {
-          serverSelect.value = '2';
-          if (typeof serverSelect2 !== 'undefined' && serverSelect2) serverSelect2.value = '2';
-        } else {
-          serverSelect.value = '1';
-          if (typeof serverSelect2 !== 'undefined' && serverSelect2) serverSelect2.value = '1';
+        let srvVal = source.server || '1';
+        if (!source.server) {
+          if (source.is4KHDHub || (source.label && source.label.includes('4KHDHub'))) srvVal = '5';
+          else if (source.isMovieBox || (source.label && source.label.includes('MovieBox'))) srvVal = '4';
+          else if (source.isMultiAudio || (source.label && source.label.includes('Multi-Audio'))) srvVal = '3';
+          else if (source.isMirror || (source.label && source.label.includes('Mirror'))) srvVal = '2';
         }
+        serverSelect.value = srvVal;
+        if (typeof serverSelect2 !== 'undefined' && serverSelect2) serverSelect2.value = srvVal;
       }
 
       if (hlsInstance) {
@@ -3504,7 +4362,7 @@ PLAYER_HTML_TEMPLATE = """<!DOCTYPE html>
 
       showBuffering(true);
       if (source.type === 'application/x-mpegURL' && Hls.isSupported()) {
-        hlsInstance = new Hls({ debug: false, enableWorker: true });
+        hlsInstance = new Hls({ debug: false, enableWorker: true, manifestLoadingTimeOut: 30000, fragLoadingTimeOut: 45000, fragLoadingMaxRetry: 4 });
         hlsInstance.loadSource(source.src);
         hlsInstance.attachMedia(video);
         hlsInstance.on(Hls.Events.AUDIO_TRACKS_UPDATED, function(event, data) {
@@ -3535,23 +4393,37 @@ PLAYER_HTML_TEMPLATE = """<!DOCTYPE html>
       }
     }
 
-        function switchServer(serverNum) {
-      if (serverNum === "3") {
-        const multiIdx = currentSources.findIndex(s => s.server === "3" || s.isMultiAudio || (s.label && s.label.includes("Multi-Audio")));
+    function switchServer(serverNum) {
+      if (serverNum === "5") {
+        const hubIdx = currentSources.findIndex(s => s.server === "5" || s.is4KHDHub || (s.label && s.label.includes("4KHDHub")));
+        if (hubIdx !== -1) {
+          playSource(hubIdx);
+        } else {
+          showError("4KHDHub HLS stream is not available for this specific title.");
+        }
+      } else if (serverNum === "4") {
+        const mbIdx = currentSources.findIndex(s => s.server === "4" || s.isMovieBox || (s.label && s.label.includes("MovieBox")));
+        if (mbIdx !== -1) {
+          playSource(mbIdx);
+        } else {
+          showError("MovieBox HLS stream is not available for this specific title.");
+        }
+      } else if (serverNum === "3") {
+        const multiIdx = currentSources.findIndex(s => s.server === "3" || (s.isMultiAudio && !s.isMovieBox) || (s.label && s.label.includes("Multi-Audio")));
         if (multiIdx !== -1) {
           playSource(multiIdx);
         } else {
           showError("Multi-Audio / Hindi stream is not available for this specific title.");
         }
       } else if (serverNum === "2") {
-        const mirrorIdx = currentSources.findIndex(s => s.isMirror || (s.label && s.label.includes("Mirror")));
+        const mirrorIdx = currentSources.findIndex(s => s.server === "2" || s.isMirror || (s.label && s.label.includes("Mirror")));
         if (mirrorIdx !== -1) {
           playSource(mirrorIdx);
         } else if (currentSources.length > 1) {
           playSource(1);
         }
       } else {
-        const primIdx = currentSources.findIndex(s => !s.isMirror && !s.isMultiAudio && s.server !== "3");
+        const primIdx = currentSources.findIndex(s => s.server === "1" || (!s.isMirror && !s.isMultiAudio && !s.isMovieBox && !s.is4KHDHub && s.server !== "3" && s.server !== "4" && s.server !== "5"));
         if (primIdx !== -1) {
           playSource(primIdx);
         } else {
