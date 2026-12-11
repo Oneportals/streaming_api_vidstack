@@ -36,7 +36,17 @@ def safe_curl_get(url, **kwargs):
         kwargs.pop("impersonate", None)
         return requests.get(url, **kwargs)
     try:
-        return curl_requests.get(url, **kwargs)
+        resp = curl_requests.get(url, **kwargs)
+        if resp.status_code in (403, 502, 503):
+            fallback_kwargs = dict(kwargs)
+            fallback_kwargs.pop("impersonate", None)
+            try:
+                resp2 = requests.get(url, **fallback_kwargs)
+                if resp2.status_code == 200:
+                    return resp2
+            except Exception:
+                pass
+        return resp
     except TypeError:
         kwargs.pop("impersonate", None)
         return requests.get(url, **kwargs)
@@ -122,10 +132,10 @@ def get_upstream_headers(target_url: str, referer: str = None, origin: str = Non
         headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         headers["Referer"] = "https://vidfast.pro/"
         headers["Origin"] = "https://vidfast.pro"
-    elif "freecdn" in target_url or "imgcdn" in target_url or "net52" in (referer or "") or "netmirror" in target_url:
+    elif "freecdn" in target_url or "imgcdn" in target_url or "makhi" in target_url or "subscdn" in target_url or "net89" in (referer or "") or "net52" in (referer or "") or "netmirror" in target_url:
         headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        headers["Referer"] = referer or "https://net52.cc/"
-        headers["Origin"] = origin or "https://net52.cc"
+        headers["Referer"] = referer or "https://net89.cc/"
+        headers["Origin"] = origin or "https://net89.cc"
     elif "novahd" in (referer or "") or "novahd" in target_url or "edgemaster.site" in target_url:
         headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         headers["Referer"] = referer or "https://novahd.cc/"
@@ -588,6 +598,30 @@ def get_tmdb_metadata(media_id: str, is_tv: bool = False) -> tuple:
             pass
     return "", ""
 
+def _verify_netmirror_playlist(vlink: str, raw_ref: str) -> tuple:
+    ref_norm = (raw_ref or "https://net89.cc").rstrip("/") + "/"
+    parsed_ref = urllib.parse.urlparse(ref_norm)
+    orig_norm = f"{parsed_ref.scheme}://{parsed_ref.netloc}" if parsed_ref.scheme and parsed_ref.netloc else "https://net89.cc"
+    hdrs = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Referer": ref_norm,
+        "Origin": orig_norm,
+    }
+    try:
+        chk = safe_curl_get(vlink, headers=hdrs, impersonate="chrome120", timeout=5)
+        if chk.status_code == 200 and "#EXTM3U" in chk.text:
+            return True, ref_norm, orig_norm
+    except Exception:
+        pass
+    # Retry with standard requests directly in case curl_cffi failed
+    try:
+        chk2 = requests.get(vlink, headers=hdrs, timeout=5)
+        if chk2.status_code == 200 and "#EXTM3U" in chk2.text:
+            return True, ref_norm, orig_norm
+    except Exception:
+        pass
+    return False, ref_norm, orig_norm
+
 def get_netmirror_direct_stream(media_id: str, is_tv: bool = False, season: int = 1, episode: int = 1) -> dict:
     try:
         title, year = get_tmdb_metadata(media_id, is_tv)
@@ -602,7 +636,7 @@ def get_netmirror_direct_stream(media_id: str, is_tv: bool = False, season: int 
                 search_url = f"{api_base}/newtv/search.php?s={urllib.parse.quote(title)}&t={int(time.time()*1000)}"
                 h = dict(NEWTV_HEADERS)
                 h["Ott"] = ott
-                sr = safe_curl_get(search_url, headers=h, impersonate="chrome120", timeout=4)
+                sr = safe_curl_get(search_url, headers=h, impersonate="chrome120", timeout=5)
                 if sr.status_code != 200:
                     continue
                 sdata = sr.json()
@@ -629,13 +663,15 @@ def get_netmirror_direct_stream(media_id: str, is_tv: bool = False, season: int 
                         pdata = pr.json()
                         vlink = pdata.get("video_link")
                         if vlink and ".m3u8" in vlink:
-                            return {
-                                "status": "success",
-                                "stream_url": vlink,
-                                "referer": pdata.get("referer", "https://net52.cc"),
-                                "origin": "https://net52.cc",
-                                "provider": f"NetMirror Multi-Audio ({ott.upper()})"
-                            }
+                            ok, ref_norm, orig_norm = _verify_netmirror_playlist(vlink, pdata.get("referer", "https://net89.cc"))
+                            if ok:
+                                return {
+                                    "status": "success",
+                                    "stream_url": vlink,
+                                    "referer": ref_norm,
+                                    "origin": orig_norm,
+                                    "provider": f"NetMirror Multi-Audio ({ott.upper()})"
+                                }
                 else:
                     post_url = f"{api_base}/newtv/post.php?id={item_id}"
                     post_r = safe_curl_get(post_url, headers=h, impersonate="chrome120", timeout=5)
@@ -671,13 +707,15 @@ def get_netmirror_direct_stream(media_id: str, is_tv: bool = False, season: int 
                                         ep_pdata = epr.json()
                                         vlink = ep_pdata.get("video_link")
                                         if vlink and ".m3u8" in vlink:
-                                            return {
-                                                "status": "success",
-                                                "stream_url": vlink,
-                                                "referer": ep_pdata.get("referer", "https://net52.cc"),
-                                                "origin": "https://net52.cc",
-                                                "provider": f"NetMirror Multi-Audio ({ott.upper()})"
-                                            }
+                                            ok, ref_norm, orig_norm = _verify_netmirror_playlist(vlink, ep_pdata.get("referer", "https://net89.cc"))
+                                            if ok:
+                                                return {
+                                                    "status": "success",
+                                                    "stream_url": vlink,
+                                                    "referer": ref_norm,
+                                                    "origin": orig_norm,
+                                                    "provider": f"NetMirror Multi-Audio ({ott.upper()})"
+                                                }
             except Exception as ott_e:
                 continue
     except Exception as e:
@@ -840,50 +878,69 @@ def build_sources_tracks_servers(stream: dict, base_server: str, media_type: str
     elif stream.get("qualities"):
         quals = stream["qualities"]
         sorted_keys = sorted(quals.keys(), key=lambda x: int(x) if x.isdigit() else 0, reverse=True)
-        top_raw_url = quals[sorted_keys[0]]["url"]
-        
-        # Probe exact duration once
-        total_dur = get_media_duration(f"{base_server}/proxy/segment?url={urllib.parse.quote(top_raw_url)}", media_id)
+        top_q = quals[sorted_keys[0]]
+        top_raw_url = top_q["url"]
+        top_hdrs = top_q.get("headers") or {}
+        top_ref = top_hdrs.get("referer") or top_hdrs.get("Referer") or ""
+        top_orig = top_hdrs.get("origin") or top_hdrs.get("Origin") or ""
 
-        for q in sorted_keys:
-            q_obj = quals[q]
-            raw_url = q_obj["url"]
-            codec_name = q_obj.get("codecName", "unknown").lower()
-            hdrs = q_obj.get("headers") or {}
-            ref = hdrs.get("referer") or hdrs.get("Referer") or ""
-            orig = hdrs.get("origin") or hdrs.get("Origin") or ""
+        # Validate that the direct MP4 URL actually resolves & serves video (skip dead hosts like fzmovies.cms)
+        mp4_reachable = False
+        if "fzmovies." not in top_raw_url:
+            try:
+                chk_hdrs = get_upstream_headers(top_raw_url, top_ref, top_orig)
+                chk_hdrs["Range"] = "bytes=0-1"
+                chk_r = session.get(top_raw_url, headers=chk_hdrs, stream=True, timeout=3)
+                ct = chk_r.headers.get("Content-Type", "").lower()
+                if chk_r.status_code in (200, 206) and "text/html" not in ct:
+                    mp4_reachable = True
+                chk_r.close()
+            except Exception as chk_e:
+                print(f"[WARN] Skipping unreachable direct MP4 quality URL ({top_raw_url[:60]}): {chk_e}")
 
-            enc_url = urllib.parse.quote(raw_url)
-            proxy_url = f"{base_server}/proxy/segment?url={enc_url}"
-            if ref:
-                proxy_url += f"&referer={urllib.parse.quote(ref)}"
-            if orig:
-                proxy_url += f"&origin={urllib.parse.quote(orig)}"
+        if mp4_reachable:
+            # Probe exact duration once
+            total_dur = get_media_duration(f"{base_server}/proxy/segment?url={urllib.parse.quote(top_raw_url)}", media_id)
 
-            label_extra = f" ({codec_name.upper()})" if codec_name in ["hevc", "h265"] else ""
-            sources.append({
-                "src": proxy_url,
-                "type": "video/mp4",
-                "label": f"{q}p HD{label_extra}",
-                "res": int(q) if q.isdigit() else 720,
-                "codec": codec_name
-            })
+            for q in sorted_keys:
+                q_obj = quals[q]
+                raw_url = q_obj["url"]
+                codec_name = q_obj.get("codecName", "unknown").lower()
+                hdrs = q_obj.get("headers") or {}
+                ref = hdrs.get("referer") or hdrs.get("Referer") or ""
+                orig = hdrs.get("origin") or hdrs.get("Origin") or ""
 
-            # If 1080p and HEVC, provide Universal H.264
-            if q == sorted_keys[0] and codec_name in ["hevc", "h265"]:
-                h264_url = f"{base_server}/proxy/h264?url={enc_url}"
+                enc_url = urllib.parse.quote(raw_url)
+                proxy_url = f"{base_server}/proxy/segment?url={enc_url}"
                 if ref:
-                    h264_url += f"&referer={urllib.parse.quote(ref)}"
+                    proxy_url += f"&referer={urllib.parse.quote(ref)}"
                 if orig:
-                    h264_url += f"&origin={urllib.parse.quote(orig)}"
+                    proxy_url += f"&origin={urllib.parse.quote(orig)}"
+
+                label_extra = f" ({codec_name.upper()})" if codec_name in ["hevc", "h265"] else ""
                 sources.append({
-                    "src": h264_url,
+                    "src": proxy_url,
                     "type": "video/mp4",
-                    "label": f"{q}p (Universal H.264 - Fast Scrubbing)",
+                    "label": f"{q}p HD{label_extra}",
                     "res": int(q) if q.isdigit() else 720,
-                    "codec": "h264",
-                    "isTranscode": True
+                    "codec": codec_name
                 })
+
+                # If 1080p and HEVC, provide Universal H.264
+                if q == sorted_keys[0] and codec_name in ["hevc", "h265"]:
+                    h264_url = f"{base_server}/proxy/h264?url={enc_url}"
+                    if ref:
+                        h264_url += f"&referer={urllib.parse.quote(ref)}"
+                    if orig:
+                        h264_url += f"&origin={urllib.parse.quote(orig)}"
+                    sources.append({
+                        "src": h264_url,
+                        "type": "video/mp4",
+                        "label": f"{q}p (Universal H.264 - Fast Scrubbing)",
+                        "res": int(q) if q.isdigit() else 720,
+                        "codec": "h264",
+                        "isTranscode": True
+                    })
 
     
         # 5. Attach Scraped Direct Mirror Stream (Zero Iframes)
@@ -940,6 +997,26 @@ async def api_debug(movie_id: str):
     except Exception as e:
         res["netmirror_base_error"] = str(e)
     try:
+        title, year = get_tmdb_metadata(movie_id, False)
+        api_base = resolve_netmirror_api_base()
+        h = dict(NEWTV_HEADERS)
+        h["Ott"] = "nf"
+        search_url = f"{api_base}/newtv/search.php?s={urllib.parse.quote(title)}&t={int(time.time()*1000)}"
+        probe = {}
+        try:
+            r_req = requests.get(search_url, headers=h, timeout=6)
+            probe["requests_status"] = r_req.status_code
+            probe["requests_body"] = r_req.text[:250]
+        except Exception as re_err:
+            probe["requests_err"] = str(re_err)
+        if HAS_CURL_CFFI:
+            try:
+                r_cc = curl_requests.get(search_url, headers=h, impersonate="chrome120", timeout=6)
+                probe["curl_cffi_status"] = r_cc.status_code
+                probe["curl_cffi_body"] = r_cc.text[:250]
+            except Exception as cc_err:
+                probe["curl_cffi_err"] = str(cc_err)
+        res["netmirror_probe"] = probe
         res["netmirror"] = get_netmirror_direct_stream(movie_id)
     except Exception as e:
         res["netmirror_error"] = str(e)
@@ -1284,7 +1361,9 @@ async def proxy_segment(request: Request, url: str, referer: str = None, origin:
             finally:
                 upstream_resp.close()
 
-        seg_type = "video/mp2t" if (("freecdn" in segment_url and segment_url.endswith(".js")) or segment_url.endswith(".ts")) else upstream_resp.headers.get("Content-Type", "video/mp4")
+        seg_path = segment_url.split("?", 1)[0].lower()
+        is_ts_seg = seg_path.endswith(".ts") or (("freecdn" in segment_url or "makhi" in segment_url) and not seg_path.endswith((".mp4", ".m4s")))
+        seg_type = "video/mp2t" if is_ts_seg else upstream_resp.headers.get("Content-Type", "video/mp4")
         response_headers["Content-Type"] = seg_type
         return StreamingResponse(
             iter_chunks(),
@@ -1988,6 +2067,12 @@ EMBED_HTML_TEMPLATE = """<!DOCTYPE html>
       videoContainer.classList.remove('hide-controls');
     });
     video.addEventListener('seeked', () => showBuffering(false));
+    video.addEventListener('error', () => {
+      if (!hlsInstance && currentSources && currentSources.length > 1 && currentSourceIdx + 1 < currentSources.length) {
+        console.warn("Native video error on source", currentSourceIdx, video.error);
+        playSource(currentSourceIdx + 1);
+      }
+    });
 
     // Keyboard Shortcuts
     window.addEventListener('keydown', (e) => {
@@ -3206,6 +3291,12 @@ PLAYER_HTML_TEMPLATE = """<!DOCTYPE html>
       videoWrapper.classList.remove('hide-controls');
     });
     video.addEventListener('seeked', () => showBuffering(false));
+    video.addEventListener('error', () => {
+      if (!hlsInstance && currentSources && currentSources.length > 1 && currentSourceIdx + 1 < currentSources.length) {
+        console.warn("Native video error on source", currentSourceIdx, video.error);
+        playSource(currentSourceIdx + 1);
+      }
+    });
 
     // Keyboard Shortcuts
     window.addEventListener('keydown', (e) => {
