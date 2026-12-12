@@ -12,6 +12,8 @@ import hmac
 import math
 import uuid
 import random
+import shutil
+import tempfile
 import threading
 import base64
 import struct
@@ -23,7 +25,7 @@ import concurrent.futures
 from collections import defaultdict
 from bs4 import BeautifulSoup
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, StreamingResponse, RedirectResponse, JSONResponse
+from fastapi.responses import HTMLResponse, StreamingResponse, RedirectResponse, JSONResponse, FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 try:
@@ -403,6 +405,9 @@ async def get_movie_subtitles(request: Request, movie_id: str, lang: str = None)
         if not captions:
             mb_data = await asyncio.to_thread(get_moviebox_direct_streams, movie_id, False, 1, 1)
             captions = list((mb_data or {}).get("captions") or [])
+        if not captions:
+            hp_data = await asyncio.to_thread(get_hdplay4u_direct_streams, movie_id, False, 1, 1)
+            captions = list((hp_data or {}).get("captions") or [])
         subtitles = build_all_subtitles(captions, base_server)
         _apply_subtitle_preference(subtitles, lang, lang_key="language")
         return {
@@ -428,6 +433,9 @@ async def get_tv_subtitles(request: Request, tv_id: str, season: int, episode: i
         if not captions:
             mb_data = await asyncio.to_thread(get_moviebox_direct_streams, tv_id, True, season, episode)
             captions = list((mb_data or {}).get("captions") or [])
+        if not captions:
+            hp_data = await asyncio.to_thread(get_hdplay4u_direct_streams, tv_id, True, season, episode)
+            captions = list((hp_data or {}).get("captions") or [])
         subtitles = build_all_subtitles(captions, base_server)
         _apply_subtitle_preference(subtitles, lang, lang_key="language")
         return {
@@ -1410,11 +1418,13 @@ def get_4khdhub_direct_streams(media_id: str, is_tv: bool = False, season: int =
             links = [a.get("href") for a in item.select("a[href]") if (a.get("href") or "").startswith("https://") and "logout" not in a.get("href", "")]
             if not links:
                 continue
-            # Strip site brand tag (-4khdhub) before checking resolution so 1080p releases aren't tagged as 4K
-            clean_for_res = re.sub(r"4khdhub", "", low_f)
-            res_num = 2160 if ("2160" in clean_for_res or "4k" in clean_for_res or "uhd" in clean_for_res) else (1080 if "1080" in clean_for_res else (720 if "720" in clean_for_res else 480))
+            # Strip site brand tag (-4khdhub) & DS4K (1080p Downscaled from 4K) before checking resolution
+            clean_for_res = re.sub(r"4khdhub|ds4k", "", low_f)
+            is_4k_tag = bool(re.search(r"\b(2160p?|uhd)\b|(?<![a-z])4k(?![a-z])", clean_for_res))
+            res_num = 2160 if is_4k_tag else (1080 if "1080" in clean_for_res else (720 if "720" in clean_for_res else 480))
             has_hindi = "hindi" in low_f or "hin" in low_f
             is_remux = "remux" in low_f
+            is_bluray = "bluray" in low_f or "bdrip" in low_f
             is_dv = bool(re.search(r"\b(dv|dovi|dolby\.?vision)\b", clean_for_res)) and ("sdr" not in low_f)
             is_x264 = ("x264" in low_f or "h264" in low_f or "avc" in low_f)
 
@@ -1423,8 +1433,8 @@ def get_4khdhub_direct_streams(media_id: str, is_tv: bool = False, season: int =
             else:
                 res_pen = 0 if res_num == 2160 else (10 if res_num == 1080 else (20 if res_num == 720 else 30))
 
-            # Prefer non-REMUX SDR compressed encodes for faster reliable 2160p streaming, and Hindi multi-audio when tied
-            encode_pen = (4 if is_remux else 0) + (2 if is_dv else 0) + (0 if is_x264 else 1)
+            # Prefer lighter WEB-DL/SDR encodes ahead of massive UHD BluRay/REMUX files for faster streaming
+            encode_pen = (6 if is_remux else 0) + (2 if is_bluray else 0) + (2 if is_dv else 0) + (0 if is_x264 else 1)
             audio_pen = 0 if has_hindi else 1
             prio = res_pen + encode_pen + audio_pen
             releases.append((prio, res_num, fname, links))
@@ -1474,6 +1484,200 @@ def get_4khdhub_direct_streams(media_id: str, is_tv: bool = False, season: int =
             return {"status": "success", "streams": streams_out}
     except Exception as e:
         print(f"[WARN] 4KHDHub direct scrape notice: {e}")
+    return {}
+
+# ==========================================
+# 3B2. HDPlay4u Provider (Hindi Dubbed + Multi-Audio Instant HLS)
+# ==========================================
+HDPLAY4U_BASE_URL = "https://hdplay4u.tv"
+HDPLAY4U_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+def _unseal_hdplay4u_url(val: str, key: str = "pa4u-stream-seal-v1") -> str:
+    if not val or not isinstance(val, str):
+        return ""
+    if not val.startswith("pa!~"):
+        return val
+    enc = val[4:]
+    pad = "=" * ((4 - len(enc) % 4) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(enc + pad)
+        kb = (key or "pa4u-stream-seal-v1").encode("utf-8")
+        return bytes([b ^ kb[i % len(kb)] for i, b in enumerate(raw)]).decode("utf-8", errors="ignore")
+    except Exception:
+        return ""
+
+def _extract_vtt_from_hls_playlist(sub_pl_url: str, hdrs: dict) -> str:
+    try:
+        r = session.get(sub_pl_url, headers=hdrs, timeout=6)
+        if not r.ok:
+            return ""
+        for ln in r.text.splitlines():
+            s_ln = ln.strip()
+            if s_ln and not s_ln.startswith("#"):
+                return urllib.parse.urljoin(sub_pl_url, s_ln)
+    except Exception:
+        pass
+    return ""
+
+def get_hdplay4u_direct_streams(media_id: str, is_tv: bool = False, season: int = 1, episode: int = 1) -> dict:
+    hdrs = {"User-Agent": HDPLAY4U_UA, "Referer": HDPLAY4U_BASE_URL + "/", "Origin": HDPLAY4U_BASE_URL}
+    try:
+        page_html = ""
+        if is_tv:
+            rtv = session.get(f"{HDPLAY4U_BASE_URL}/series/tmdb-tv-{media_id}", headers=hdrs, timeout=9, allow_redirects=True)
+            if rtv.ok and "__PA_PLAY__" in rtv.text:
+                base_series = re.sub(r"/s-\d+/ep-\d+.*$", "", str(rtv.url))
+                target_ep = f"{base_series}/s-{int(season):02d}/ep-{int(episode):02d}"
+                if f"/s-{int(season):02d}/ep-{int(episode):02d}" in str(rtv.url):
+                    page_html = rtv.text
+                else:
+                    rep = session.get(target_ep, headers=hdrs, timeout=9)
+                    if rep.ok and "__PA_PLAY__" in rep.text:
+                        page_html = rep.text
+        else:
+            rmov = session.get(f"{HDPLAY4U_BASE_URL}/watch/tmdb-{media_id}", headers=hdrs, timeout=9, allow_redirects=True)
+            if rmov.ok and "__PA_PLAY__" in rmov.text:
+                page_html = rmov.text
+
+        # Fallback: search via /api/search.php by TMDB title if direct tmdb-{id} route wasn't indexed
+        if not page_html:
+            title, _ = get_tmdb_metadata(media_id, is_tv)
+            if title:
+                rs = session.get(f"{HDPLAY4U_BASE_URL}/api/search.php", params={"q": title}, headers=hdrs, timeout=8)
+                if rs.ok:
+                    items = (rs.json() or {}).get("items") or []
+                    clean_target = _clean_match_title(title)
+                    chosen = None
+                    for it in items:
+                        if str(it.get("tmdb_id") or "") == str(media_id):
+                            chosen = it
+                            break
+                        if not chosen and _clean_match_title(it.get("title") or "") == clean_target:
+                            chosen = it
+                    if chosen and (chosen.get("imdb_id") or chosen.get("watch")):
+                        path = (
+                            f"/series/{chosen['imdb_id']}/s-{int(season):02d}/ep-{int(episode):02d}"
+                            if is_tv and chosen.get("imdb_id")
+                            else (chosen.get("watch") or f"/watch/{chosen.get('imdb_id')}")
+                        )
+                        rp = session.get(urllib.parse.urljoin(HDPLAY4U_BASE_URL, path), headers=hdrs, timeout=9)
+                        if rp.ok and "__PA_PLAY__" in rp.text:
+                            page_html = rp.text
+
+        if not page_html:
+            return {}
+
+        m_key = re.search(r'window\.__PA_SEAL_KEY__\s*=\s*"([^"]+)"', page_html)
+        seal_key = m_key.group(1) if m_key else "pa4u-stream-seal-v1"
+        m_play = re.search(r"window\.__PA_PLAY__\s*=\s*(\{.*?\});", page_html, re.DOTALL)
+        if not m_play:
+            return {}
+        play_data = json.loads(m_play.group(1))
+        if not play_data.get("ok"):
+            return {}
+
+        dur_sec = float((play_data.get("item") or {}).get("duration_sec") or 0)
+        if dur_sec <= 0:
+            dur_sec = float((play_data.get("movie") or {}).get("runtime_minutes") or 0) * 60.0
+
+        streams_out = []
+        captions_out = []
+        seen_cap_urls = set()
+
+        for st in (play_data.get("streams") or []):
+            m3u8_url = _unseal_hdplay4u_url(st.get("m3u8_url") or "", seal_key)
+            if not m3u8_url or not m3u8_url.startswith("http"):
+                continue
+
+            audio_tracks = []
+            max_res = max([int(q.get("height") or 0) for q in (st.get("qualities") or [])] or [1080])
+            sub_playlist_jobs = []
+
+            try:
+                rm = session.get(m3u8_url, headers=hdrs, timeout=8)
+                if rm.ok and "#EXTM3U" in rm.text:
+                    for ln in rm.text.splitlines():
+                        s_ln = ln.strip()
+                        if s_ln.startswith("#EXT-X-MEDIA:") and 'TYPE=AUDIO' in s_ln:
+                            m_name = re.search(r'NAME="([^"]+)"', s_ln)
+                            m_lang = re.search(r'LANGUAGE="([^"]+)"', s_ln)
+                            m_def = re.search(r'DEFAULT=(YES|NO)', s_ln)
+                            m_ch = re.search(r'CHANNELS="([^"]+)"', s_ln)
+                            a_code = (m_lang.group(1) if m_lang else "und").lower()
+                            a_name = m_name.group(1) if m_name else _LANG_NAME_MAP.get(a_code, a_code.upper())
+                            ch_val = int(m_ch.group(1)) if m_ch and m_ch.group(1).isdigit() else 2
+                            audio_tracks.append({
+                                "index": len(audio_tracks),
+                                "aidx": len(audio_tracks),
+                                "lang": a_code,
+                                "label": a_name,
+                                "channels": ch_val,
+                                "codec": "aac",
+                                "default": (m_def.group(1) == "YES") if m_def else (len(audio_tracks) == 0),
+                            })
+                        elif s_ln.startswith("#EXT-X-MEDIA:") and 'TYPE=SUBTITLES' in s_ln:
+                            m_uri = re.search(r'URI="([^"]+)"', s_ln)
+                            m_name = re.search(r'NAME="([^"]+)"', s_ln)
+                            m_lang = re.search(r'LANGUAGE="([^"]+)"', s_ln)
+                            if m_uri:
+                                sub_pl = urllib.parse.urljoin(m3u8_url, m_uri.group(1))
+                                sub_playlist_jobs.append((
+                                    m_name.group(1) if m_name else "English",
+                                    (m_lang.group(1) if m_lang else "en").lower(),
+                                    sub_pl,
+                                ))
+                        elif s_ln.startswith("#EXT-X-STREAM-INF:") and "RESOLUTION=" in s_ln:
+                            m_res = re.search(r"RESOLUTION=\d+x(\d+)", s_ln)
+                            if m_res:
+                                max_res = max(max_res, int(m_res.group(1)))
+
+                    # Resolve VTT subtitle URLs from subtitle playlists
+                    for s_idx, (s_name, s_code, s_pl) in enumerate(sub_playlist_jobs[:6]):
+                        vtt_url = _extract_vtt_from_hls_playlist(s_pl, hdrs)
+                        if vtt_url and vtt_url not in seen_cap_urls:
+                            seen_cap_urls.add(vtt_url)
+                            captions_out.append({
+                                "id": f"hp_{s_idx}_{s_code}",
+                                "language": s_name,
+                                "srclang": s_code,
+                                "url": vtt_url,
+                            })
+            except Exception:
+                pass
+
+            if not audio_tracks:
+                for l_idx, lg in enumerate(st.get("languages") or []):
+                    audio_tracks.append({
+                        "index": l_idx,
+                        "aidx": l_idx,
+                        "lang": (lg.get("code") or "und").lower(),
+                        "label": lg.get("name") or lg.get("code") or "Audio",
+                        "channels": 2,
+                        "codec": "aac",
+                        "default": (l_idx == 0),
+                    })
+
+            lang_names = "/".join([lg.get("name") or lg.get("code") for lg in (st.get("languages") or [])][:3])
+            lbl = f"{max_res}p Instant HLS ({lang_names or 'Hindi/Multi-Audio'})"
+            streams_out.append({
+                "url": m3u8_url,
+                "res": max_res,
+                "label": lbl,
+                "referer": HDPLAY4U_BASE_URL + "/",
+                "origin": HDPLAY4U_BASE_URL,
+                "audio_tracks": audio_tracks,
+                "version_label": st.get("label") or st.get("print_name") or "",
+            })
+
+        if streams_out or captions_out:
+            return {
+                "status": "success",
+                "streams": streams_out,
+                "captions": captions_out,
+                "duration": dur_sec,
+            }
+    except Exception as e:
+        print(f"[WARN] HDPlay4u direct scrape notice: {e}")
     return {}
 
 # ==========================================
@@ -1636,6 +1840,20 @@ def _parse_target_res(quality: str = None):
     m = re.search(r"(\d{3,4})", q)
     return int(m.group(1)) if m else None
 
+def make_vod_fmp4_url(base_server: str, raw_url: str, referer: str = "", origin: str = "", dur: float = 0.0, aidx: int = -1, audio: str = None) -> str:
+    u = f"{base_server}/proxy/vod_fmp4.m3u8?url={urllib.parse.quote(raw_url)}"
+    if referer:
+        u += f"&referer={urllib.parse.quote(referer)}"
+    if origin:
+        u += f"&origin={urllib.parse.quote(origin)}"
+    if dur and float(dur) > 0:
+        u += f"&dur={int(float(dur))}"
+    if aidx is not None and int(aidx) >= 0:
+        u += f"&aidx={int(aidx)}"
+    if audio:
+        u += f"&audio={urllib.parse.quote(str(audio))}"
+    return u
+
 def build_sources_tracks_servers(
     stream: dict,
     base_server: str,
@@ -1648,6 +1866,7 @@ def build_sources_tracks_servers(
     aidx: int = -1,
     sub: str = None,
     strict_quality: bool = False,
+    prefer_h264: bool = False,
 ):
     sources = []
     tracks = []
@@ -1661,16 +1880,18 @@ def build_sources_tracks_servers(
         {"id": "2", "name": "🌐 Server 2: Mirror HLS Direct (VidSrc)", "type": "native"},
         {"id": "3", "name": "🎧 Server 3: Multi-Audio / Hindi Dubbed (NetMirror & Nova)", "type": "native"},
         {"id": "4", "name": "🎬 Server 4: MovieBox HLS (Direct + Hindi Dub)", "type": "native"},
-        {"id": "5", "name": "💎 Server 5: 4KHDHub HLS (Multi-Audio / MKV->HLS)", "type": "native"}
+        {"id": "5", "name": "💎 Server 5: 4KHDHub HLS (Multi-Audio / MKV->HLS)", "type": "native"},
+        {"id": "6", "name": "🚀 Server 6: HDPlay4u Instant HLS (Hindi Dub & Multi-Audio)", "type": "native"}
     ]
     is_tv = (media_type == "tv")
 
     # Launch fallback & direct providers concurrently so response latency stays fast
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
         fut_vidsrc = executor.submit(get_vidsrc_direct_stream, media_id, is_tv, season, episode)
         fut_multi = executor.submit(get_multiaudio_hindi_stream, media_id, is_tv, season, episode)
         fut_moviebox = executor.submit(get_moviebox_direct_streams, media_id, is_tv, season, episode)
         fut_4khdhub = executor.submit(get_4khdhub_direct_streams, media_id, is_tv, season, episode, quality)
+        fut_hdplay4u = executor.submit(get_hdplay4u_direct_streams, media_id, is_tv, season, episode)
 
         try:
             m_data = fut_vidsrc.result(timeout=12)
@@ -1688,11 +1909,24 @@ def build_sources_tracks_servers(
             hub_data = fut_4khdhub.result(timeout=16)
         except Exception:
             hub_data = {}
+        try:
+            hp_data = fut_hdplay4u.result(timeout=12)
+        except Exception:
+            hp_data = {}
 
-    # 2. Subtitles with Indian Languages (merge MovieBox captions if primary has none)
+    # 2. Subtitles with Indian Languages (merge MovieBox & HDPlay4u captions if primary has none)
     captions = list(stream.get("captions") or [])
     if not captions and mb_data.get("captions"):
         captions = mb_data["captions"]
+    if not captions and hp_data.get("captions"):
+        captions = hp_data["captions"]
+    elif hp_data.get("captions"):
+        seen_cap_langs = {((c.get("language") or "").lower(), (c.get("srclang") or "").lower()) for c in captions}
+        for hc in hp_data["captions"]:
+            key = ((hc.get("language") or "").lower(), (hc.get("srclang") or "").lower())
+            if key not in seen_cap_langs:
+                captions.append(hc)
+                seen_cap_langs.add(key)
     sub_objs = build_all_subtitles(captions, base_server)
     for s in sub_objs:
         tracks.append({
@@ -1911,13 +2145,8 @@ def build_sources_tracks_servers(
                     "channels": int(st.get("channels") or 2),
                     "default": (st_idx == chosen_idx),
                     "stream_url": make_vod_hls_url(
-                        base_server,
-                        h_s["url"],
-                        referer=h_ref,
-                        origin=h_orig,
-                        dur=h_dur,
-                        aidx=st_idx,
-                        max_h=h_res,
+                        base_server, h_s["url"], referer=h_ref, origin=h_orig,
+                        dur=h_dur, aidx=st_idx, max_h=h_res,
                     ),
                 })
 
@@ -1940,6 +2169,45 @@ def build_sources_tracks_servers(
     except Exception as e:
         print(f"[WARN] 4KHDHub Server 5 build notice: {e}")
 
+    # 8B. Server 6: HDPlay4u Direct (Instant Pre-Encoded Hindi Dub & English Multi-Audio HLS)
+    try:
+        hp_dur = float(hp_data.get("duration") or 0.0)
+        if hp_dur > 0 and total_dur == 7200.0:
+            total_dur = hp_dur
+        for hp_s in (hp_data.get("streams") or []):
+            hp_ref = hp_s.get("referer", HDPLAY4U_BASE_URL + "/")
+            hp_orig = hp_s.get("origin", HDPLAY4U_BASE_URL)
+            hp_res = int(hp_s.get("res") or 1080)
+            enc_hp = urllib.parse.quote(hp_s["url"])
+            base_hp_m3u8 = f"{base_server}/proxy/m3u8?url={enc_hp}&referer={urllib.parse.quote(hp_ref)}&origin={urllib.parse.quote(hp_orig)}"
+            if audio:
+                base_hp_m3u8 += f"&audio={urllib.parse.quote(str(audio))}"
+
+            hp_audio_tracks = []
+            for at in (hp_s.get("audio_tracks") or []):
+                lang_c = at.get("lang") or "und"
+                hp_at = dict(at)
+                hp_at["stream_url"] = f"{base_server}/proxy/m3u8?url={enc_hp}&referer={urllib.parse.quote(hp_ref)}&origin={urllib.parse.quote(hp_orig)}&audio={urllib.parse.quote(lang_c)}"
+                if audio:
+                    q_aud = audio.strip().lower()
+                    aliases = ["hi", "hin", "hindi"] if q_aud in ("hi", "hin", "hindi") else [q_aud]
+                    hp_at["default"] = any(a in lang_c.lower() or a in (at.get("label") or "").lower() for a in aliases)
+                hp_audio_tracks.append(hp_at)
+
+            sources.append({
+                "src": base_hp_m3u8,
+                "type": "application/x-mpegURL",
+                "label": f"🚀 HDPlay4u {hp_s['label']}",
+                "res": hp_res,
+                "codec": "h264",
+                "isHDPlay4u": True,
+                "isMultiAudio": len(hp_audio_tracks) > 1 or True,
+                "audio_tracks": hp_audio_tracks,
+                "server": "6"
+            })
+    except Exception as e:
+        print(f"[WARN] HDPlay4u Server 6 build notice: {e}")
+
     # 9. Normalize, sort highest quality first (2160p -> 1080p -> 720p -> 480p), and filter if quality requested
     def _audio_pref_bonus(src_item: dict) -> int:
         if not audio:
@@ -1959,10 +2227,22 @@ def build_sources_tracks_servers(
             m_r = re.search(r"(\d{3,4})p", s.get("label") or "")
             s["res"] = int(m_r.group(1)) if m_r else 720
 
+    def _codec_speed_score(s_item: dict) -> int:
+        # At 1080p or when HDPlay4u matches, native instant CDN HLS beats live transcode.
+        # At 2160p, zero-CPU fMP4 copy beats software H.264 re-encode on Chrome/Edge/Safari.
+        if s_item.get("isHDPlay4u"):
+            return 3
+        if s_item.get("isFmp4Copy"):
+            return 1 if prefer_h264 else 4
+        if s_item.get("codec") == "h264":
+            return 2
+        return 1
+
     sources.sort(
         key=lambda s: (
             int(s.get("res") or 0),
             _audio_pref_bonus(s),
+            _codec_speed_score(s),
             1 if s.get("is4KHDHub") else 0,
             1 if s.get("type") == "application/x-mpegURL" else 0,
         ),
@@ -2072,6 +2352,10 @@ async def api_debug(movie_id: str):
         res["fourkhdhub"] = get_4khdhub_direct_streams(movie_id)
     except Exception as e:
         res["fourkhdhub_error"] = str(e)
+    try:
+        res["hdplay4u"] = get_hdplay4u_direct_streams(movie_id)
+    except Exception as e:
+        res["hdplay4u_error"] = str(e)
     return res
 
 @app.get("/api/source/{movie_id}")
@@ -2095,6 +2379,8 @@ async def api_source_for_videojs(
         except Exception:
             pass
     strict_q = bool(strict or qp.get("strict") in ("1", "true", "yes"))
+    ua_hdr = (request.headers.get("user-agent") or "").lower()
+    prefer_h264 = ("firefox" in ua_hdr and "chrome" not in ua_hdr)
 
     stream = {}
     try:
@@ -2119,6 +2405,7 @@ async def api_source_for_videojs(
             aidx,
             sub,
             strict_q,
+            prefer_h264,
         )
         if not sources:
             return JSONResponse({"status": "error", "message": "No stream found for this movie ID across any servers"}, status_code=404)
@@ -2160,6 +2447,8 @@ async def api_source_for_tv(
         except Exception:
             pass
     strict_q = bool(strict or qp.get("strict") in ("1", "true", "yes"))
+    ua_hdr = (request.headers.get("user-agent") or "").lower()
+    prefer_h264 = ("firefox" in ua_hdr and "chrome" not in ua_hdr)
 
     stream = {}
     try:
@@ -2184,6 +2473,7 @@ async def api_source_for_tv(
             aidx,
             sub,
             strict_q,
+            prefer_h264,
         )
         if not sources:
             return JSONResponse({"status": "error", "message": "No stream found for this TV episode across any servers"}, status_code=404)
@@ -2381,7 +2671,7 @@ async def api_direct_stream_json(request: Request, movie_id: str, lang: str = No
 # 5. HLS & Video Proxy Endpoints (With Instant Seek Support)
 # ==========================================
 @app.api_route("/proxy/m3u8", methods=["GET", "HEAD"])
-async def proxy_m3u8(request: Request, url: str, referer: str = None, origin: str = None):
+async def proxy_m3u8(request: Request, url: str, referer: str = None, origin: str = None, audio: str = None):
     try:
         if request.method == "HEAD":
             return Response(
@@ -2410,10 +2700,39 @@ async def proxy_m3u8(request: Request, url: str, referer: str = None, origin: st
         if enc_orig:
             extra_params += f"&origin={enc_orig}"
 
+        raw_lines = content.splitlines()
+
+        # If master playlist has TYPE=AUDIO + ?audio= parameter, rewrite DEFAULT=YES onto matching track
+        audio_aliases = None
+        if audio:
+            aq = audio.strip().lower()
+            audio_aliases = {
+                "hi": ("hi", "hin", "hindi"), "hindi": ("hi", "hin", "hindi"),
+                "en": ("en", "eng", "english"), "english": ("en", "eng", "english"),
+                "ta": ("ta", "tam", "tamil"), "te": ("te", "tel", "telugu"),
+                "ml": ("ml", "mal", "malayalam"), "kn": ("kn", "kan", "kannada"),
+                "es": ("es", "spa", "spanish"), "fr": ("fr", "fra", "french"),
+            }.get(aq, (aq,))
+
+        has_matching_audio = False
+        if audio_aliases:
+            for ln in raw_lines:
+                st = ln.strip()
+                if st.startswith("#EXT-X-MEDIA:") and "TYPE=AUDIO" in st:
+                    ml = re.search(r'LANGUAGE="([^"]+)"', st)
+                    mn = re.search(r'NAME="([^"]+)"', st)
+                    lv = (ml.group(1) if ml else "").lower()
+                    nv = (mn.group(1) if mn else "").lower()
+                    if any(a == lv or a in nv for a in audio_aliases):
+                        has_matching_audio = True
+                        break
+
         rewritten_lines = []
         tag_uri_regex = re.compile(r'URI="([^"]+)"')
+        next_is_playlist = False
+        matched_default_assigned = False
 
-        for line in content.splitlines():
+        for line in raw_lines:
             stripped = line.strip()
             if not stripped:
                 rewritten_lines.append(line)
@@ -2426,20 +2745,41 @@ async def proxy_m3u8(request: Request, url: str, referer: str = None, origin: st
                     return f'URI="/proxy/segment?url={enc_target}{extra_params}"'
                 rewritten_lines.append(tag_uri_regex.sub(replace_tag_uri, stripped))
             elif stripped.startswith("#EXT-X-MEDIA"):
+                # Both TYPE=AUDIO and TYPE=SUBTITLES URI= targets in HLS are child m3u8 playlists (even when disguised as .jpg/.png/.html)
                 def replace_media_uri(match):
                     target = urllib.parse.urljoin(base_url, match.group(1))
                     enc_target = urllib.parse.quote(target)
-                    if ".m3u8" in target:
-                        return f'URI="/proxy/m3u8?url={enc_target}{extra_params}"'
-                    return f'URI="/proxy/segment?url={enc_target}{extra_params}"'
-                rewritten_lines.append(tag_uri_regex.sub(replace_media_uri, stripped))
+                    return f'URI="/proxy/m3u8?url={enc_target}{extra_params}"'
+                updated_line = tag_uri_regex.sub(replace_media_uri, stripped)
+                if has_matching_audio and "TYPE=AUDIO" in updated_line:
+                    ml = re.search(r'LANGUAGE="([^"]+)"', updated_line)
+                    mn = re.search(r'NAME="([^"]+)"', updated_line)
+                    lv = (ml.group(1) if ml else "").lower()
+                    nv = (mn.group(1) if mn else "").lower()
+                    is_match = (not matched_default_assigned) and any(a == lv or a in nv for a in audio_aliases)
+                    if is_match:
+                        matched_default_assigned = True
+                        updated_line = re.sub(r'DEFAULT=(YES|NO)', 'DEFAULT=YES', updated_line)
+                    else:
+                        updated_line = re.sub(r'DEFAULT=(YES|NO)', 'DEFAULT=NO', updated_line)
+                rewritten_lines.append(updated_line)
+            elif stripped.startswith("#EXT-X-I-FRAME-STREAM-INF"):
+                def replace_iframe_uri(match):
+                    target = urllib.parse.urljoin(base_url, match.group(1))
+                    enc_target = urllib.parse.quote(target)
+                    return f'URI="/proxy/m3u8?url={enc_target}{extra_params}"'
+                rewritten_lines.append(tag_uri_regex.sub(replace_iframe_uri, stripped))
+            elif stripped.startswith("#EXT-X-STREAM-INF"):
+                next_is_playlist = True
+                rewritten_lines.append(line)
             elif not stripped.startswith("#"):
                 target_url = urllib.parse.urljoin(base_url, stripped)
                 enc_target = urllib.parse.quote(target_url)
-                if ".m3u8" in target_url:
+                if next_is_playlist or ".m3u8" in target_url:
                     rewritten_lines.append(f"/proxy/m3u8?url={enc_target}{extra_params}")
                 else:
                     rewritten_lines.append(f"/proxy/segment?url={enc_target}{extra_params}")
+                next_is_playlist = False
             else:
                 rewritten_lines.append(line)
 
@@ -2495,9 +2835,19 @@ async def proxy_segment(request: Request, url: str, referer: str = None, origin:
             if k in upstream_resp.headers:
                 response_headers[k] = upstream_resp.headers[k]
 
+        # Peek first chunk to override spoofed Content-Type headers (.jpg/.html/.css/.png -> TS/VTT/MP4)
+        chunk_iter = upstream_resp.iter_content(chunk_size=128 * 1024)
+        first_chunk = b""
+        for c in chunk_iter:
+            if c:
+                first_chunk = c
+                break
+
         def iter_chunks():
             try:
-                for chunk in upstream_resp.iter_content(chunk_size=128 * 1024):
+                if first_chunk:
+                    yield first_chunk
+                for chunk in chunk_iter:
                     if chunk:
                         yield chunk
             except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
@@ -2506,8 +2856,16 @@ async def proxy_segment(request: Request, url: str, referer: str = None, origin:
                 upstream_resp.close()
 
         seg_path = segment_url.split("?", 1)[0].lower()
-        is_ts_seg = seg_path.endswith(".ts") or (("freecdn" in segment_url or "makhi" in segment_url) and not seg_path.endswith((".mp4", ".m4s")))
-        seg_type = "video/mp2t" if is_ts_seg else upstream_resp.headers.get("Content-Type", "video/mp4")
+        seg_type = upstream_resp.headers.get("Content-Type", "video/mp4")
+        if first_chunk:
+            if first_chunk[0] == 0x47 and (len(first_chunk) < 189 or first_chunk[188] == 0x47):
+                seg_type = "video/mp2t"
+            elif first_chunk.lstrip()[:6] == b"WEBVTT":
+                seg_type = "text/vtt; charset=utf-8"
+            elif b"ftyp" in first_chunk[:32] or b"moof" in first_chunk[:32]:
+                seg_type = "video/mp4"
+        if seg_path.endswith(".ts") or (("freecdn" in segment_url or "makhi" in segment_url) and not seg_path.endswith((".mp4", ".m4s"))):
+            seg_type = "video/mp2t"
         response_headers["Content-Type"] = seg_type
         return StreamingResponse(
             iter_chunks(),
@@ -2662,6 +3020,15 @@ async def proxy_vod_m3u8(
             t += seg_len
         lines.append("#EXT-X-ENDLIST")
 
+        # Pre-warm continuous background transcode session immediately while returning m3u8
+        is_direct_h264 = (vcodec == "h264" and pix_fmt in ("yuv420p", "yuvj420p", "") and (int(max_h) <= 0 or int(max_h) >= 1080))
+        if not is_direct_h264 and not request.query_params.get("noprewarm"):
+            threading.Thread(
+                target=_get_or_spawn_ts_session,
+                args=(stream_url, 0.0, vcodec, pix_fmt, chosen_a["codec"], chosen_a["channels"], chosen_a["idx"], max_h, ref, orig),
+                daemon=True,
+            ).start()
+
         return Response(
             content="\n".join(lines) + "\n",
             media_type="application/vnd.apple.mpegurl",
@@ -2687,7 +3054,10 @@ def _build_vod_ffmpeg_cmd(
     hdrs = get_upstream_headers(stream_url, ref, orig)
     hdrs_str = _build_ffmpeg_headers_arg(hdrs)
 
-    cmd = [ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error"]
+    cmd = [
+        ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+        "-probesize", "1500000", "-analyzeduration", "1500000",
+    ]
     if hdrs_str:
         cmd += ["-headers", hdrs_str]
     cmd += [
@@ -2695,6 +3065,7 @@ def _build_vod_ffmpeg_cmd(
         "-ss", f"{max(0.0, float(start)):.3f}",
         "-i", stream_url,
         "-t", f"{max(0.5, min(20.0, float(dur))):.3f}",
+        "-sn", "-dn",
         "-map", "0:v:0",
         "-map", f"0:a:{max(0, int(aidx))}?",
         "-threads", "0",
@@ -2707,9 +3078,8 @@ def _build_vod_ffmpeg_cmd(
         if 0 < mh < 2160:
             max_w = 1920 if mh == 1080 else (1280 if mh == 720 else (854 if mh == 480 else ((mh * 16 // 9) // 2 * 2)))
             cmd += ["-vf", f"scale='min({max_w},iw)':-2"]
-        # Preserve native 2160p pixels when max_h >= 2160 or 0, with high bitrate ceiling for 4K clarity
         if mh >= 2160 or mh <= 0:
-            crf_v, maxrate_v, bufsize_v = "23", "10000k", "20000k"
+            crf_v, maxrate_v, bufsize_v = "24", "8500k", "17000k"
         elif mh >= 1080:
             crf_v, maxrate_v, bufsize_v = "23", "6000k", "12000k"
         else:
@@ -2774,6 +3144,271 @@ async def _stream_vod_ffmpeg(proc, first_chunk: bytes):
             except Exception:
                 proc.kill()
 
+# Persistent Background VOD Muxer Sessions (fMP4 Zero-CPU Copy & Continuous H.264 Lookahead)
+VOD_SESS_ROOT = os.path.join(tempfile.gettempdir(), "ai_merged_vod_sessions")
+os.makedirs(VOD_SESS_ROOT, exist_ok=True)
+_VOD_SESS_LOCK = threading.Lock()
+_VOD_FMP4_SESSIONS = {}
+_VOD_TS_SESSIONS = {}
+
+def _stop_vod_session_obj(sess: dict):
+    proc = sess.get("proc")
+    if proc and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=1.5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    sdir = sess.get("dir")
+    if sdir and os.path.isdir(sdir):
+        try:
+            shutil.rmtree(sdir, ignore_errors=True)
+        except Exception:
+            pass
+
+def _cleanup_vod_sessions(max_idle: float = 420.0, max_total: int = 4):
+    now = time.time()
+    for store in (_VOD_FMP4_SESSIONS, _VOD_TS_SESSIONS):
+        stale = [k for k, v in store.items() if (now - v.get("last_access", 0)) > max_idle]
+        for k in stale:
+            _stop_vod_session_obj(store.pop(k))
+        if len(store) > max_total:
+            oldest = sorted(store.items(), key=lambda kv: kv[1].get("last_access", 0))
+            for k, _ in oldest[:len(store) - max_total]:
+                _stop_vod_session_obj(store.pop(k))
+
+@app.api_route("/proxy/vod_fmp4.m3u8", methods=["GET", "HEAD"])
+async def proxy_vod_fmp4_m3u8(
+    request: Request,
+    url: str,
+    referer: str = None,
+    origin: str = None,
+    dur: float = 0.0,
+    aidx: int = -1,
+    audio: str = None,
+    seek: float = 0.0,
+):
+    try:
+        if request.method == "HEAD":
+            return Response(
+                status_code=200,
+                media_type="application/vnd.apple.mpegurl",
+                headers={"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "*"}
+            )
+        stream_url = _clean_proxy_param(url)
+        ref = _clean_proxy_param(referer)
+        orig = _clean_proxy_param(origin)
+
+        info = await asyncio.to_thread(probe_vod_media, stream_url, ref, orig, dur)
+        a_streams = info.get("audio_streams") or [{"idx": 0, "codec": "unknown", "channels": 2, "lang": "und", "title": ""}]
+        chosen_pos = _match_audio_stream_index(a_streams, audio_pref=audio, aidx=aidx)
+        chosen_a = a_streams[chosen_pos]
+        seek_sec = max(0.0, float(seek or 0.0))
+
+        sess_key = hashlib.sha1(f"fmp4|{stream_url}|{chosen_a['idx']}|{int(seek_sec)}".encode("utf-8")).hexdigest()[:16]
+        ffmpeg_bin = r"C:\ffmpeg\bin\ffmpeg.exe" if os.path.exists(r"C:\ffmpeg\bin\ffmpeg.exe") else "ffmpeg"
+        hdrs = get_upstream_headers(stream_url, ref, orig)
+        hdrs_str = _build_ffmpeg_headers_arg(hdrs)
+
+        with _VOD_SESS_LOCK:
+            _cleanup_vod_sessions()
+            sess = _VOD_FMP4_SESSIONS.get(sess_key)
+            need_start = (sess is None) or (sess["proc"].poll() is not None and not os.path.exists(os.path.join(sess["dir"], "prog.m3u8")))
+            if need_start:
+                if sess:
+                    _stop_vod_session_obj(_VOD_FMP4_SESSIONS.pop(sess_key))
+                sess_dir = os.path.join(VOD_SESS_ROOT, f"fmp4_{sess_key}")
+                shutil.rmtree(sess_dir, ignore_errors=True)
+                os.makedirs(sess_dir, exist_ok=True)
+                cmd = [
+                    ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+                    "-probesize", "1500000", "-analyzeduration", "1500000",
+                ]
+                if hdrs_str:
+                    cmd += ["-headers", hdrs_str]
+                cmd += [
+                    "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "4",
+                    "-ss", f"{seek_sec:.3f}",
+                    "-i", stream_url,
+                    "-sn", "-dn",
+                    "-map", "0:v:0",
+                    "-map", f"0:a:{max(0, int(chosen_a['idx']))}?",
+                    "-c:v", "copy", "-tag:v", "hvc1",
+                ]
+                if chosen_a.get("codec") == "aac" and int(chosen_a.get("channels") or 2) <= 2:
+                    cmd += ["-c:a", "copy"]
+                else:
+                    cmd += ["-c:a", "aac", "-ac", "2", "-b:a", "128k", "-ar", "48000"]
+                cmd += [
+                    "-f", "hls",
+                    "-hls_time", "4",
+                    "-hls_list_size", "0",
+                    "-hls_playlist_type", "event",
+                    "-hls_flags", "independent_segments+temp_file",
+                    "-hls_segment_type", "fmp4",
+                    "-hls_fmp4_init_filename", "init.mp4",
+                    "-hls_segment_filename", "seg_%05d.m4s",
+                    "prog.m3u8",
+                ]
+                proc = subprocess.Popen(cmd, cwd=sess_dir, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                sess = {"dir": sess_dir, "proc": proc, "last_access": time.time()}
+                _VOD_FMP4_SESSIONS[sess_key] = sess
+            sess["last_access"] = time.time()
+
+        sess_dir = sess["dir"]
+        proc = sess["proc"]
+        pl_path = os.path.join(sess_dir, "prog.m3u8")
+        init_path = os.path.join(sess_dir, "init.mp4")
+
+        # Wait asynchronously until init.mp4 and first segment are written to disk
+        deadline = time.time() + 35.0
+        pl_text = ""
+        while time.time() < deadline:
+            if os.path.exists(pl_path) and os.path.exists(init_path):
+                try:
+                    with open(pl_path, "r", encoding="utf-8", errors="ignore") as f:
+                        txt = f.read()
+                    if ".m4s" in txt:
+                        pl_text = txt
+                        break
+                except Exception:
+                    pass
+            if proc.poll() is not None and not pl_text:
+                err_msg = ""
+                try:
+                    err_msg = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", errors="ignore")[:300]
+                except Exception:
+                    pass
+                raise RuntimeError(f"fMP4 muxer exited ({proc.returncode}): {err_msg}")
+            await asyncio.sleep(0.2)
+
+        if not pl_text:
+            raise HTTPException(status_code=504, detail="fMP4 initial segment timeout")
+
+        out_lines = []
+        for ln in pl_text.splitlines():
+            s_ln = ln.strip()
+            if s_ln.startswith("#EXT-X-MAP:"):
+                out_lines.append(re.sub(r'URI="([^"]+)"', rf'URI="/proxy/vod_sess/fmp4_{sess_key}/\1"', s_ln))
+            elif s_ln and not s_ln.startswith("#"):
+                out_lines.append(f"/proxy/vod_sess/fmp4_{sess_key}/{s_ln}")
+            else:
+                out_lines.append(ln)
+
+        return Response(
+            content="\n".join(out_lines) + "\n",
+            media_type="application/vnd.apple.mpegurl",
+            headers={"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "*", "Cache-Control": "no-cache"}
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"VOD fMP4 error: {e}")
+
+@app.api_route("/proxy/vod_sess/{folder}/{filename}", methods=["GET", "HEAD"])
+async def proxy_vod_session_file(request: Request, folder: str, filename: str):
+    if not re.match(r"^(fmp4|ts)_[a-f0-9]{16}$", folder) or not re.match(r"^[a-zA-Z0-9_.-]+$", filename):
+        raise HTTPException(status_code=400, detail="Invalid VOD session path")
+    fpath = os.path.join(VOD_SESS_ROOT, folder, filename)
+    if not os.path.isfile(fpath):
+        raise HTTPException(status_code=404, detail="VOD session segment not found")
+    sess_key = folder.split("_", 1)[1]
+    with _VOD_SESS_LOCK:
+        if folder.startswith("fmp4_") and sess_key in _VOD_FMP4_SESSIONS:
+            _VOD_FMP4_SESSIONS[sess_key]["last_access"] = time.time()
+        elif folder.startswith("ts_") and sess_key in _VOD_TS_SESSIONS:
+            _VOD_TS_SESSIONS[sess_key]["last_access"] = time.time()
+    mtype = "video/mp2t" if filename.endswith(".ts") else "video/mp4"
+    if request.method == "HEAD":
+        return Response(status_code=200, media_type=mtype, headers={"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "*"})
+    return FileResponse(fpath, media_type=mtype, headers={"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "*", "Cache-Control": "public, max-age=300"})
+
+def _get_or_spawn_ts_session(stream_url: str, start: float, vcodec: str, pix_fmt: str, acodec: str, ach: int, aidx: int, max_h: int, ref: str, orig: str):
+    start_f = max(0.0, float(start))
+    sess_key = hashlib.sha1(f"ts|{stream_url}|{aidx}|{int(max_h)}".encode("utf-8")).hexdigest()[:16]
+    ffmpeg_bin = r"C:\ffmpeg\bin\ffmpeg.exe" if os.path.exists(r"C:\ffmpeg\bin\ffmpeg.exe") else "ffmpeg"
+    hdrs = get_upstream_headers(stream_url, ref, orig)
+    hdrs_str = _build_ffmpeg_headers_arg(hdrs)
+
+    with _VOD_SESS_LOCK:
+        _cleanup_vod_sessions()
+        sess = _VOD_TS_SESSIONS.get(sess_key)
+        need_respawn = False
+        if not sess:
+            need_respawn = True
+        else:
+            rel_idx = int(round((start_f - sess["base_start"]) / 4.0))
+            if rel_idx < 0 or rel_idx > sess.get("max_served", 0) + 4:
+                seg_candidate = os.path.join(sess["dir"], f"seg_{rel_idx:05d}.ts")
+                if rel_idx < 0 or not os.path.exists(seg_candidate):
+                    need_respawn = True
+            elif sess["proc"].poll() is not None and not os.path.exists(os.path.join(sess["dir"], f"seg_{rel_idx:05d}.ts")):
+                need_respawn = True
+
+        if need_respawn:
+            if sess:
+                _stop_vod_session_obj(_VOD_TS_SESSIONS.pop(sess_key))
+            sess_dir = os.path.join(VOD_SESS_ROOT, f"ts_{sess_key}")
+            shutil.rmtree(sess_dir, ignore_errors=True)
+            os.makedirs(sess_dir, exist_ok=True)
+            cmd = [
+                ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+                "-probesize", "1500000", "-analyzeduration", "1500000",
+            ]
+            if hdrs_str:
+                cmd += ["-headers", hdrs_str]
+            cmd += [
+                "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "4",
+                "-ss", f"{start_f:.3f}",
+                "-i", stream_url,
+                "-sn", "-dn",
+                "-map", "0:v:0",
+                "-map", f"0:a:{max(0, int(aidx))}?",
+                "-threads", "0",
+            ]
+            mh = int(max_h or 0)
+            if 0 < mh < 2160:
+                max_w = 1920 if mh == 1080 else (1280 if mh == 720 else (854 if mh == 480 else ((mh * 16 // 9) // 2 * 2)))
+                cmd += ["-vf", f"scale='min({max_w},iw)':-2"]
+            if mh >= 2160 or mh <= 0:
+                crf_v, maxrate_v, bufsize_v = "24", "8500k", "17000k"
+            elif mh >= 1080:
+                crf_v, maxrate_v, bufsize_v = "23", "6000k", "12000k"
+            else:
+                crf_v, maxrate_v, bufsize_v = "23", "3500k", "7000k"
+            cmd += [
+                "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                "-pix_fmt", "yuv420p", "-profile:v", "main", "-level", "5.1",
+                "-crf", crf_v, "-maxrate", maxrate_v, "-bufsize", bufsize_v,
+                "-g", "48", "-sc_threshold", "0",
+                "-force_key_frames", "expr:gte(t,n_forced*4)",
+            ]
+            if acodec == "aac" and int(ach) <= 2:
+                cmd += ["-c:a", "copy"]
+            else:
+                cmd += ["-c:a", "aac", "-ac", "2", "-b:a", "128k", "-ar", "48000"]
+            cmd += [
+                "-output_ts_offset", f"{start_f:.3f}",
+                "-muxdelay", "0",
+                "-f", "hls",
+                "-hls_time", "4",
+                "-hls_list_size", "0",
+                "-hls_flags", "independent_segments+temp_file",
+                "-hls_segment_filename", "seg_%05d.ts",
+                "prog.m3u8",
+            ]
+            proc = subprocess.Popen(cmd, cwd=sess_dir, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            sess = {"dir": sess_dir, "proc": proc, "base_start": start_f, "max_served": 0, "last_access": time.time()}
+            _VOD_TS_SESSIONS[sess_key] = sess
+
+        sess["last_access"] = time.time()
+        rel_idx = max(0, int(round((start_f - sess["base_start"]) / 4.0)))
+        sess["max_served"] = max(sess.get("max_served", 0), rel_idx)
+        return sess, rel_idx
+
 @app.api_route("/proxy/vod_seg.ts", methods=["GET", "HEAD"])
 async def proxy_vod_segment(
     request: Request,
@@ -2799,6 +3434,25 @@ async def proxy_vod_segment(
         stream_url = _clean_proxy_param(url)
         ref = _clean_proxy_param(referer)
         orig = _clean_proxy_param(origin)
+
+        # Use persistent continuous HLS lookahead session when transcoding (eliminates per-segment HTTP/MKV reconnect overhead)
+        is_direct_h264_copy = (vcodec == "h264" and pix_fmt in ("yuv420p", "yuvj420p", "") and (int(max_h) <= 0 or int(max_h) >= 1080))
+        if not is_direct_h264_copy and abs(float(dur) - 4.0) < 0.5:
+            sess, rel_idx = await asyncio.to_thread(
+                _get_or_spawn_ts_session, stream_url, start, vcodec, pix_fmt, acodec, ach, aidx, max_h, ref, orig
+            )
+            seg_path = os.path.join(sess["dir"], f"seg_{rel_idx:05d}.ts")
+            deadline = time.time() + 45.0
+            while time.time() < deadline:
+                if os.path.exists(seg_path) and os.path.getsize(seg_path) > 0:
+                    return FileResponse(
+                        seg_path,
+                        media_type="video/mp2t",
+                        headers={"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "*", "Cache-Control": "public, max-age=300"}
+                    )
+                if sess["proc"].poll() is not None and not os.path.exists(seg_path):
+                    break
+                await asyncio.sleep(0.15)
 
         cmd = _build_vod_ffmpeg_cmd(stream_url, start, dur, vcodec, pix_fmt, acodec, ach, aidx, max_h, ref, orig)
         proc, first_chunk = await asyncio.to_thread(_start_vod_ffmpeg_proc, cmd)
