@@ -352,14 +352,59 @@ def build_all_subtitles(captions: list, base_server: str) -> list:
 
     return subtitles
 
+def _apply_subtitle_preference(items: list, pref_lang: str = None, lang_key: str = "language"):
+    if not items or not pref_lang:
+        return items
+    q = pref_lang.strip().lower()
+    if q in ("off", "none", "disable"):
+        for it in items:
+            it["default"] = False
+        return items
+    aliases = {
+        "hi": ("hi", "hin", "hindi"),
+        "en": ("en", "eng", "english"),
+        "es": ("es", "spa", "spanish", "español"),
+        "fr": ("fr", "fra", "fre", "french", "français"),
+        "ta": ("ta", "tam", "tamil"),
+        "te": ("te", "tel", "telugu"),
+        "ml": ("ml", "mal", "malayalam"),
+        "kn": ("kn", "kan", "kannada"),
+        "bn": ("bn", "ben", "bengali"),
+        "mr": ("mr", "mar", "marathi"),
+        "pa": ("pa", "pan", "punjabi"),
+        "gu": ("gu", "guj", "gujarati"),
+    }
+    terms = aliases.get(q, (q,))
+    matched_idx = None
+    for idx, it in enumerate(items):
+        srclang = (it.get("srclang") or "").lower()
+        lbl = (it.get(lang_key) or "").lower()
+        if srclang == q or any(t == srclang or t in lbl for t in terms):
+            matched_idx = idx
+            break
+    if matched_idx is not None:
+        for idx, it in enumerate(items):
+            it["default"] = (idx == matched_idx)
+        chosen = items.pop(matched_idx)
+        items.insert(0, chosen)
+    return items
+
 @app.get("/api/subtitles/{movie_id}")
-async def get_movie_subtitles(request: Request, movie_id: str):
+async def get_movie_subtitles(request: Request, movie_id: str, lang: str = None):
     base_server = get_base_url(request)
+    captions = []
     try:
-        data = await get_movie(movie_id)
-        stream = data.get("stream") if data else None
-        captions = stream.get("captions", []) if stream else []
+        try:
+            data = await get_movie(movie_id)
+            stream = data.get("stream") if data else None
+            captions = list(stream.get("captions", []) if stream else [])
+        except Exception as e:
+            print(f"[WARN] VidLink subtitle fetch notice for {movie_id}: {e}")
+        if not captions:
+            mb_data = await asyncio.to_thread(get_moviebox_direct_streams, movie_id, False, 1, 1)
+            captions = list((mb_data or {}).get("captions") or [])
         subtitles = build_all_subtitles(captions, base_server)
+        _apply_subtitle_preference(subtitles, lang, lang_key="language")
         return {
             "status": "success",
             "movie_id": movie_id,
@@ -370,13 +415,21 @@ async def get_movie_subtitles(request: Request, movie_id: str):
         return JSONResponse({"status": "error", "message": str(e)}, status_code=500)
 
 @app.get("/api/subtitles/tv/{tv_id}/{season}/{episode}")
-async def get_tv_subtitles(request: Request, tv_id: str, season: int, episode: int):
+async def get_tv_subtitles(request: Request, tv_id: str, season: int, episode: int, lang: str = None):
     base_server = get_base_url(request)
+    captions = []
     try:
-        data = await get_tv(tv_id, season, episode)
-        stream = data.get("stream") if data else None
-        captions = stream.get("captions", []) if stream else []
+        try:
+            data = await get_tv(tv_id, season, episode)
+            stream = data.get("stream") if data else None
+            captions = list(stream.get("captions", []) if stream else [])
+        except Exception as e:
+            print(f"[WARN] VidLink TV subtitle fetch notice for {tv_id}: {e}")
+        if not captions:
+            mb_data = await asyncio.to_thread(get_moviebox_direct_streams, tv_id, True, season, episode)
+            captions = list((mb_data or {}).get("captions") or [])
         subtitles = build_all_subtitles(captions, base_server)
+        _apply_subtitle_preference(subtitles, lang, lang_key="language")
         return {
             "status": "success",
             "tv_id": tv_id,
@@ -1292,7 +1345,7 @@ def _resolve_4khdhub_mirror_url(mirror_url: str) -> list:
         pass
     return []
 
-def get_4khdhub_direct_streams(media_id: str, is_tv: bool = False, season: int = 1, episode: int = 1) -> dict:
+def get_4khdhub_direct_streams(media_id: str, is_tv: bool = False, season: int = 1, episode: int = 1, target_quality: str = None) -> dict:
     try:
         title, year = get_tmdb_metadata(media_id, is_tv)
         if not title:
@@ -1330,6 +1383,19 @@ def get_4khdhub_direct_streams(media_id: str, is_tv: bool = False, season: int =
             return {}
         psoup = BeautifulSoup(pr.text, "html.parser")
         items = psoup.select("#episodes .episode-download-item") if is_tv else psoup.select(".download-item")
+
+        target_res = None
+        if target_quality:
+            tq = str(target_quality).strip().lower()
+            if "2160" in tq or "4k" in tq or "uhd" in tq:
+                target_res = 2160
+            elif "1080" in tq:
+                target_res = 1080
+            elif "720" in tq:
+                target_res = 720
+            elif "480" in tq:
+                target_res = 480
+
         releases = []
         for item in items:
             ft_el = item.select_one(".episode-file-title" if is_tv else ".file-title")
@@ -1344,38 +1410,65 @@ def get_4khdhub_direct_streams(media_id: str, is_tv: bool = False, season: int =
             links = [a.get("href") for a in item.select("a[href]") if (a.get("href") or "").startswith("https://") and "logout" not in a.get("href", "")]
             if not links:
                 continue
-            res_num = 2160 if ("2160" in low_f or "4k" in low_f) else (1080 if "1080" in low_f else (720 if "720" in low_f else 480))
+            # Strip site brand tag (-4khdhub) before checking resolution so 1080p releases aren't tagged as 4K
+            clean_for_res = re.sub(r"4khdhub", "", low_f)
+            res_num = 2160 if ("2160" in clean_for_res or "4k" in clean_for_res or "uhd" in clean_for_res) else (1080 if "1080" in clean_for_res else (720 if "720" in clean_for_res else 480))
             has_hindi = "hindi" in low_f or "hin" in low_f
-            # Prefer 1080p over 2160p REMUX for smoother web HLS transcoding, and prefer Hindi audio releases
-            prio = (0 if has_hindi else 10) + (0 if res_num == 1080 else (1 if res_num == 720 else 2))
+            is_remux = "remux" in low_f
+            is_dv = bool(re.search(r"\b(dv|dovi|dolby\.?vision)\b", clean_for_res)) and ("sdr" not in low_f)
+            is_x264 = ("x264" in low_f or "h264" in low_f or "avc" in low_f)
+
+            if target_res:
+                res_pen = 0 if res_num == target_res else (30 + abs(res_num - target_res) // 100)
+            else:
+                res_pen = 0 if res_num == 2160 else (10 if res_num == 1080 else (20 if res_num == 720 else 30))
+
+            # Prefer non-REMUX SDR compressed encodes for faster reliable 2160p streaming, and Hindi multi-audio when tied
+            encode_pen = (4 if is_remux else 0) + (2 if is_dv else 0) + (0 if is_x264 else 1)
+            audio_pen = 0 if has_hindi else 1
+            prio = res_pen + encode_pen + audio_pen
             releases.append((prio, res_num, fname, links))
 
         if not releases:
             return {}
         releases.sort(key=lambda x: x[0])
 
-        streams_out = []
-        seen_urls = set()
-        for _, res_num, fname, links in releases[:4]:
-            # Prefer HubCloud/GreenMotors links first
-            hub_links = [l for l in links if "greenmotors" in l or "hubcloud" in l][:1] or links[:1]
+        # Pick diverse top candidates (prefer best 2160p + best 1080p, or top 3 of target_res)
+        candidates = []
+        seen_res_counts = {}
+        for rel in releases:
+            r_num = rel[1]
+            limit_for_res = 2 if (target_res == r_num or r_num == 2160) else 1
+            if seen_res_counts.get(r_num, 0) < limit_for_res:
+                candidates.append(rel)
+                seen_res_counts[r_num] = seen_res_counts.get(r_num, 0) + 1
+            if len(candidates) >= 4:
+                break
+
+        def _resolve_release(rel_tuple):
+            _, r_num, f_name, r_links = rel_tuple
+            hub_links = [l for l in r_links if "greenmotors" in l or "hubcloud" in l][:1] or r_links[:1]
             cands = _resolve_4khdhub_mirror_url(hub_links[0])
             for _, cand_url, cand_lbl in cands[:4]:
-                if cand_url in seen_urls:
-                    continue
-                if _is_url_reachable(cand_url, {"User-Agent": FOURKHDHUB_UA, "Referer": FOURKHDHUB_BASE_URL.rstrip("/")}, timeout=3.5):
-                    seen_urls.add(cand_url)
-                    streams_out.append({
+                if _is_url_reachable(cand_url, {"User-Agent": FOURKHDHUB_UA, "Referer": FOURKHDHUB_BASE_URL.rstrip("/")}, timeout=4.0):
+                    return {
                         "url": cand_url,
-                        "res": res_num,
-                        "label": f"{res_num}p {cand_lbl} ({'Hindi/' if 'hindi' in fname.lower() else ''}MKV->HLS)",
-                        "filename": fname,
+                        "res": r_num,
+                        "label": f"{r_num}p {cand_lbl} ({'Hindi/' if 'hindi' in f_name.lower() else ''}MKV->HLS)",
+                        "filename": f_name,
                         "referer": FOURKHDHUB_BASE_URL,
                         "origin": FOURKHDHUB_BASE_URL.rstrip("/"),
-                    })
-                    break
-            if len(streams_out) >= 2:
-                break
+                    }
+            return None
+
+        streams_out = []
+        seen_urls = set()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            resolved_list = list(ex.map(_resolve_release, candidates))
+        for item in resolved_list:
+            if item and item["url"] not in seen_urls:
+                seen_urls.add(item["url"])
+                streams_out.append(item)
 
         if streams_out:
             return {"status": "success", "streams": streams_out}
@@ -1393,7 +1486,7 @@ def _build_ffmpeg_headers_arg(headers: dict) -> str:
         return ""
     return "".join(f"{k}: {v}\r\n" for k, v in headers.items() if v)
 
-def probe_vod_media(stream_url: str, referer: str = None, origin: str = None, hint_dur: float = 0.0) -> dict:
+def probe_vod_media(stream_url: str, referer: str = None, origin: str = None, hint_dur: float = 0.0, timeout: int = 10) -> dict:
     now = time.time()
     cached = _VOD_PROBE_CACHE.get(stream_url)
     if cached and (now - cached.get("_ts", 0) < 1800):
@@ -1405,15 +1498,16 @@ def probe_vod_media(stream_url: str, referer: str = None, origin: str = None, hi
         "audio_streams": [{"idx": 0, "codec": "unknown", "channels": 2, "lang": "und", "title": ""}],
         "_ts": now,
     }
+    probed_ok = False
     try:
-        ffprobe_bin = r"C:\ffmpeg\bin\ffprobe.exe" if os.path.exists(r"C:\ffmpeg\bin\ffprobe.exe") else "ffprobe"
+        ffprobe_bin = r"C:\ffmpeg\bin\ffmpeg.exe" if False else (r"C:\ffmpeg\bin\ffprobe.exe" if os.path.exists(r"C:\ffmpeg\bin\ffprobe.exe") else "ffprobe")
         hdrs = get_upstream_headers(stream_url, referer, origin)
         hdrs_str = _build_ffmpeg_headers_arg(hdrs)
-        cmd = [ffprobe_bin, "-v", "error"]
+        cmd = [ffprobe_bin, "-v", "error", "-probesize", "3000000", "-analyzeduration", "3000000"]
         if hdrs_str:
             cmd += ["-headers", hdrs_str]
         cmd += ["-show_entries", "format=duration:stream=index,codec_type,codec_name,pix_fmt,channels:stream_tags=language,title", "-of", "json", stream_url]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         if proc.returncode == 0 and proc.stdout.strip():
             data = json.loads(proc.stdout)
             fmt_dur = float((data.get("format") or {}).get("duration") or 0)
@@ -1426,6 +1520,7 @@ def probe_vod_media(stream_url: str, referer: str = None, origin: str = None, hi
                 if st_type == "video" and info["vcodec"] == "unknown":
                     info["vcodec"] = (st.get("codec_name") or "unknown").lower()
                     info["pix_fmt"] = (st.get("pix_fmt") or "").lower()
+                    probed_ok = True
                 elif st_type == "audio":
                     tags = st.get("tags") or {}
                     a_streams.append({
@@ -1440,10 +1535,75 @@ def probe_vod_media(stream_url: str, referer: str = None, origin: str = None, hi
                 info["audio_streams"] = a_streams
     except Exception as e:
         print(f"[WARN] ffprobe VOD notice: {e}")
-    _VOD_PROBE_CACHE[stream_url] = info
+    # Only cache successful probes so transient HTTP timeouts don't poison 30-min cache
+    if probed_ok:
+        _VOD_PROBE_CACHE[stream_url] = info
     return info
 
-def make_vod_hls_url(base_server: str, raw_url: str, referer: str = "", origin: str = "", dur: float = 0.0, aidx: int = -1) -> str:
+_LANG_NAME_MAP = {
+    "eng": "English", "en": "English",
+    "hin": "Hindi", "hi": "Hindi",
+    "tam": "Tamil", "ta": "Tamil",
+    "tel": "Telugu", "te": "Telugu",
+    "mal": "Malayalam", "ml": "Malayalam",
+    "kan": "Kannada", "kn": "Kannada",
+    "ben": "Bengali", "bn": "Bengali",
+    "mar": "Marathi", "mr": "Marathi",
+    "pan": "Punjabi", "pa": "Punjabi",
+    "guj": "Gujarati", "gu": "Gujarati",
+    "spa": "Spanish", "es": "Spanish",
+    "fre": "French", "fra": "French", "fr": "French",
+    "ger": "German", "deu": "German", "de": "German",
+    "jpn": "Japanese", "ja": "Japanese",
+    "kor": "Korean", "ko": "Korean",
+    "chi": "Chinese", "zho": "Chinese", "zh": "Chinese",
+    "und": "Default Audio",
+}
+
+def _match_audio_stream_index(a_streams: list, audio_pref: str = None, aidx: int = -1) -> int:
+    if not a_streams:
+        return 0
+    if aidx is not None and int(aidx) >= 0 and int(aidx) < len(a_streams):
+        return int(aidx)
+    if audio_pref:
+        q = audio_pref.strip().lower()
+        aliases = {
+            "hi": ("hi", "hin", "hindi"),
+            "hindi": ("hi", "hin", "hindi"),
+            "en": ("en", "eng", "english"),
+            "english": ("en", "eng", "english"),
+            "ta": ("ta", "tam", "tamil"),
+            "te": ("te", "tel", "telugu"),
+            "ml": ("ml", "mal", "malayalam"),
+            "es": ("es", "spa", "spanish"),
+            "fr": ("fr", "fra", "fre", "french"),
+        }
+        terms = aliases.get(q, (q,))
+        for i, st in enumerate(a_streams):
+            lang_v = (st.get("lang") or "").lower()
+            title_v = (st.get("title") or "").lower()
+            if any(t == lang_v or t in title_v for t in terms):
+                return i
+    else:
+        for i, st in enumerate(a_streams):
+            if "hin" in (st.get("lang") or "") or "hindi" in (st.get("title") or ""):
+                return i
+    return 0
+
+def _format_audio_label(st: dict, idx: int) -> str:
+    lang_code = (st.get("lang") or "und").lower()
+    raw_title = (st.get("title") or "").strip()
+    lang_name = _LANG_NAME_MAP.get(lang_code, lang_code.upper() if lang_code != "und" else f"Track {idx + 1}")
+    codec = (st.get("codec") or "").upper()
+    ch = st.get("channels") or 2
+    ch_lbl = "5.1" if int(ch) >= 6 else f"{ch}ch"
+    base = raw_title.title() if raw_title and lang_name.lower() not in raw_title.lower() else lang_name
+    if raw_title and lang_name.lower() in raw_title.lower():
+        base = raw_title.title()
+    tech = f"{codec} {ch_lbl}".strip() if codec and codec != "UNKNOWN" else ch_lbl
+    return f"{base} ({tech})" if tech else base
+
+def make_vod_hls_url(base_server: str, raw_url: str, referer: str = "", origin: str = "", dur: float = 0.0, aidx: int = -1, max_h: int = 0, audio: str = None) -> str:
     u = f"{base_server}/proxy/vod.m3u8?url={urllib.parse.quote(raw_url)}"
     if referer:
         u += f"&referer={urllib.parse.quote(referer)}"
@@ -1451,15 +1611,49 @@ def make_vod_hls_url(base_server: str, raw_url: str, referer: str = "", origin: 
         u += f"&origin={urllib.parse.quote(origin)}"
     if dur and float(dur) > 0:
         u += f"&dur={int(float(dur))}"
-    if aidx >= 0:
-        u += f"&aidx={aidx}"
+    if aidx is not None and int(aidx) >= 0:
+        u += f"&aidx={int(aidx)}"
+    if audio:
+        u += f"&audio={urllib.parse.quote(str(audio))}"
+    if max_h and int(max_h) > 0:
+        u += f"&max_h={int(max_h)}"
     return u
 
-def build_sources_tracks_servers(stream: dict, base_server: str, media_type: str, media_id: str, season: int = 1, episode: int = 1):
+def _parse_target_res(quality: str = None):
+    if not quality:
+        return None
+    q = str(quality).strip().lower()
+    if "2160" in q or "4k" in q or "uhd" in q:
+        return 2160
+    if "1080" in q:
+        return 1080
+    if "720" in q:
+        return 720
+    if "480" in q:
+        return 480
+    if "360" in q:
+        return 360
+    m = re.search(r"(\d{3,4})", q)
+    return int(m.group(1)) if m else None
+
+def build_sources_tracks_servers(
+    stream: dict,
+    base_server: str,
+    media_type: str,
+    media_id: str,
+    season: int = 1,
+    episode: int = 1,
+    quality: str = None,
+    audio: str = None,
+    aidx: int = -1,
+    sub: str = None,
+    strict_quality: bool = False,
+):
     sources = []
     tracks = []
     servers = []
     total_dur = 7200.0
+    req_res = _parse_target_res(quality)
 
     # 1. Native Direct Streams (100% Native HTML5 Video & HLS - Zero Iframes)
     servers = [
@@ -1476,7 +1670,7 @@ def build_sources_tracks_servers(stream: dict, base_server: str, media_type: str
         fut_vidsrc = executor.submit(get_vidsrc_direct_stream, media_id, is_tv, season, episode)
         fut_multi = executor.submit(get_multiaudio_hindi_stream, media_id, is_tv, season, episode)
         fut_moviebox = executor.submit(get_moviebox_direct_streams, media_id, is_tv, season, episode)
-        fut_4khdhub = executor.submit(get_4khdhub_direct_streams, media_id, is_tv, season, episode)
+        fut_4khdhub = executor.submit(get_4khdhub_direct_streams, media_id, is_tv, season, episode, quality)
 
         try:
             m_data = fut_vidsrc.result(timeout=12)
@@ -1509,6 +1703,8 @@ def build_sources_tracks_servers(stream: dict, base_server: str, media_type: str
             "label": s["language"],
             "default": s["default"]
         })
+    if sub:
+        _apply_subtitle_preference(tracks, sub, lang_key="label")
 
     # 3. Primary VidLink HLS Playlist
     if stream.get("type") == "hls" or stream.get("playlist"):
@@ -1524,6 +1720,7 @@ def build_sources_tracks_servers(stream: dict, base_server: str, media_type: str
             "src": proxy_m3u8,
             "type": "application/x-mpegURL",
             "label": "Auto HLS",
+            "res": 1080,
             "codec": "h264",
             "server": "1"
         })
@@ -1552,16 +1749,21 @@ def build_sources_tracks_servers(stream: dict, base_server: str, media_type: str
                 hdrs = q_obj.get("headers") or {}
                 ref = hdrs.get("referer") or hdrs.get("Referer") or ""
                 orig = hdrs.get("origin") or hdrs.get("Origin") or ""
+                q_res = int(q) if q.isdigit() else 720
 
                 # Convert HEVC/desktop codecs into HLS streamable H.264/AAC; keep native H.264 MP4 fast proxy too
                 if codec_name in ["hevc", "h265", "av1", "vp9"]:
-                    vod_hls = make_vod_hls_url(base_server, raw_url, ref, orig, dur=total_dur)
+                    vod_hls = make_vod_hls_url(base_server, raw_url, ref, orig, dur=total_dur, aidx=aidx, max_h=q_res, audio=audio)
                     sources.append({
                         "src": vod_hls,
                         "type": "application/x-mpegURL",
                         "label": f"{q}p HLS (Browser H.264 Stream)",
-                        "res": int(q) if q.isdigit() else 720,
+                        "res": q_res,
                         "codec": "h264",
+                        "raw_url": raw_url,
+                        "referer": ref,
+                        "origin": orig,
+                        "isVodHls": True,
                         "server": "1"
                     })
                 else:
@@ -1575,7 +1777,7 @@ def build_sources_tracks_servers(stream: dict, base_server: str, media_type: str
                         "src": proxy_url,
                         "type": "video/mp4",
                         "label": f"{q}p HD",
-                        "res": int(q) if q.isdigit() else 720,
+                        "res": q_res,
                         "codec": codec_name,
                         "server": "1"
                     })
@@ -1590,6 +1792,7 @@ def build_sources_tracks_servers(stream: dict, base_server: str, media_type: str
                 "src": p_mirror,
                 "type": "application/x-mpegURL",
                 "label": "Mirror HLS (Direct Scraped Stream)",
+                "res": 1080,
                 "codec": "h264",
                 "isMirror": True,
                 "server": "2"
@@ -1609,6 +1812,7 @@ def build_sources_tracks_servers(stream: dict, base_server: str, media_type: str
                 "src": p_multiaudio,
                 "type": "application/x-mpegURL",
                 "label": "🎧 Multi-Audio HLS (Hindi / Dual Audio)",
+                "res": 1080,
                 "codec": "h264",
                 "isMultiAudio": True,
                 "server": "3"
@@ -1622,21 +1826,34 @@ def build_sources_tracks_servers(stream: dict, base_server: str, media_type: str
             dur_s = mb_s.get("duration") or 0
             if dur_s > 0 and total_dur == 7200.0:
                 total_dur = float(dur_s)
+            mb_ref = mb_s.get("referer", MOVIEBOX_STREAM_REFERER)
+            mb_orig = mb_s.get("origin", "https://sportslive.wine")
+            mb_res = int(mb_s.get("res") or 480)
+            mb_lang = mb_s.get("lang") or "Original Audio"
             mb_hls = make_vod_hls_url(
                 base_server,
                 mb_s["url"],
-                referer=mb_s.get("referer", MOVIEBOX_STREAM_REFERER),
-                origin=mb_s.get("origin", "https://sportslive.wine"),
+                referer=mb_ref,
+                origin=mb_orig,
                 dur=dur_s,
+                aidx=aidx,
+                max_h=mb_res,
+                audio=audio,
             )
             sources.append({
                 "src": mb_hls,
                 "type": "application/x-mpegURL",
-                "label": f"🎬 MovieBox {mb_s['res']}p HLS ({mb_s['lang']})",
-                "res": mb_s["res"],
+                "label": f"🎬 MovieBox {mb_res}p HLS ({mb_lang})",
+                "res": mb_res,
                 "codec": "h264",
                 "isMovieBox": True,
-                "isMultiAudio": ("hindi" in mb_s["lang"].lower()),
+                "isVodHls": True,
+                "isMultiAudio": ("hindi" in mb_lang.lower()),
+                "audio_lang": mb_lang,
+                "raw_url": mb_s["url"],
+                "referer": mb_ref,
+                "origin": mb_orig,
+                "dur": dur_s,
                 "server": "4"
             })
     except Exception as e:
@@ -1644,26 +1861,162 @@ def build_sources_tracks_servers(stream: dict, base_server: str, media_type: str
 
     # 8. Server 5: 4KHDHub Direct (MKV/HEVC/DDP5.1 Converted to HLS Streamable H.264/AAC)
     try:
-        for h_s in (hub_data.get("streams") or []):
+        hub_streams = hub_data.get("streams") or []
+        # Probe top 2 4KHDHub MKV streams concurrently (wait() never raises TimeoutError on partial timeouts)
+        hub_probes = {}
+        if hub_streams:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pex:
+                fmap = {
+                    pex.submit(probe_vod_media, hs["url"], hs.get("referer", FOURKHDHUB_BASE_URL), hs.get("origin", FOURKHDHUB_BASE_URL.rstrip("/")), 0.0, 7): hs["url"]
+                    for hs in hub_streams[:2]
+                }
+                done_futs, _ = concurrent.futures.wait(fmap.keys(), timeout=7.5)
+                for fut in done_futs:
+                    try:
+                        hub_probes[fmap[fut]] = fut.result()
+                    except Exception:
+                        pass
+
+        for h_s in hub_streams:
+            h_ref = h_s.get("referer", FOURKHDHUB_BASE_URL)
+            h_orig = h_s.get("origin", FOURKHDHUB_BASE_URL.rstrip("/"))
+            h_res = int(h_s.get("res") or 1080)
+            p_info = hub_probes.get(h_s["url"]) or {}
+            h_dur = float(p_info.get("duration") or 0.0)
+            if h_dur > 0 and h_dur != 7200.0:
+                total_dur = h_dur
+
+            a_streams = p_info.get("audio_streams") or []
+            chosen_idx = _match_audio_stream_index(a_streams, audio_pref=audio, aidx=aidx)
             hub_hls = make_vod_hls_url(
                 base_server,
                 h_s["url"],
-                referer=h_s.get("referer", FOURKHDHUB_BASE_URL),
-                origin=h_s.get("origin", FOURKHDHUB_BASE_URL.rstrip("/")),
+                referer=h_ref,
+                origin=h_orig,
+                dur=h_dur,
+                aidx=chosen_idx if a_streams else aidx,
+                max_h=h_res,
+                audio=audio,
             )
+
+            audio_tracks_meta = []
+            for st in a_streams:
+                st_idx = int(st.get("idx", 0))
+                audio_tracks_meta.append({
+                    "index": st_idx,
+                    "aidx": st_idx,
+                    "lang": st.get("lang") or "und",
+                    "label": _format_audio_label(st, st_idx),
+                    "codec": st.get("codec") or "unknown",
+                    "channels": int(st.get("channels") or 2),
+                    "default": (st_idx == chosen_idx),
+                    "stream_url": make_vod_hls_url(
+                        base_server,
+                        h_s["url"],
+                        referer=h_ref,
+                        origin=h_orig,
+                        dur=h_dur,
+                        aidx=st_idx,
+                        max_h=h_res,
+                    ),
+                })
+
             sources.append({
                 "src": hub_hls,
                 "type": "application/x-mpegURL",
                 "label": f"💎 4KHDHub {h_s['label']}",
-                "res": h_s["res"],
+                "res": h_res,
                 "codec": "h264",
                 "is4KHDHub": True,
+                "isVodHls": True,
+                "isMultiAudio": len(audio_tracks_meta) > 1 or ("hindi" in h_s["label"].lower()),
+                "audio_tracks": audio_tracks_meta,
+                "raw_url": h_s["url"],
+                "referer": h_ref,
+                "origin": h_orig,
+                "dur": h_dur,
                 "server": "5"
             })
     except Exception as e:
         print(f"[WARN] 4KHDHub Server 5 build notice: {e}")
 
-    return sources, tracks, servers, total_dur
+    # 9. Normalize, sort highest quality first (2160p -> 1080p -> 720p -> 480p), and filter if quality requested
+    def _audio_pref_bonus(src_item: dict) -> int:
+        if not audio:
+            return 0
+        q_aud = audio.strip().lower()
+        lbl_low = (src_item.get("label") or "").lower()
+        lang_low = (src_item.get("audio_lang") or "").lower()
+        if any(t in lbl_low or t in lang_low for t in ([q_aud] + (["hindi", "hin"] if q_aud in ("hi", "hin", "hindi") else []))):
+            return 1
+        for at in (src_item.get("audio_tracks") or []):
+            if q_aud in (at.get("lang") or "").lower() or q_aud in (at.get("label") or "").lower():
+                return 1
+        return 0
+
+    for s_idx, s in enumerate(sources):
+        if "res" not in s or not s["res"]:
+            m_r = re.search(r"(\d{3,4})p", s.get("label") or "")
+            s["res"] = int(m_r.group(1)) if m_r else 720
+
+    sources.sort(
+        key=lambda s: (
+            int(s.get("res") or 0),
+            _audio_pref_bonus(s),
+            1 if s.get("is4KHDHub") else 0,
+            1 if s.get("type") == "application/x-mpegURL" else 0,
+        ),
+        reverse=True,
+    )
+
+    if req_res:
+        exact_matches = [s for s in sources if int(s.get("res") or 0) == req_res]
+        if exact_matches:
+            sources = exact_matches
+        elif strict_quality:
+            sources = []
+
+    # Build unified audio_tracks list for easy frontend audio switcher UI
+    combined_audio = []
+    seen_audio_keys = set()
+    for s_idx, s in enumerate(sources):
+        if s.get("audio_tracks"):
+            for at in s["audio_tracks"]:
+                item = dict(at)
+                item["source_index"] = s_idx
+                item["quality"] = s.get("res")
+                item["server"] = s.get("server")
+                key = (item.get("server"), item.get("quality"), item.get("aidx"), item.get("lang"))
+                if key not in seen_audio_keys:
+                    seen_audio_keys.add(key)
+                    combined_audio.append(item)
+        elif s.get("audio_lang") or s.get("isMultiAudio"):
+            a_lbl = s.get("audio_lang") or ("Hindi / Dual Audio" if s.get("isMultiAudio") else "Default Audio")
+            a_lang = "hin" if "hindi" in a_lbl.lower() else ("eng" if "original" in a_lbl.lower() or "eng" in a_lbl.lower() else "und")
+            key = (s.get("server"), s.get("res"), a_lbl)
+            if key not in seen_audio_keys:
+                seen_audio_keys.add(key)
+                combined_audio.append({
+                    "index": len(combined_audio),
+                    "aidx": 0,
+                    "lang": a_lang,
+                    "label": f"{a_lbl} ({s.get('res', '')}p)",
+                    "quality": s.get("res"),
+                    "server": s.get("server"),
+                    "source_index": s_idx,
+                    "default": (len(combined_audio) == 0),
+                    "stream_url": s["src"],
+                })
+
+    # Clean internal helper fields while keeping audio_tracks & metadata intact
+    for s in sources:
+        s.pop("raw_url", None)
+        s.pop("referer", None)
+        s.pop("origin", None)
+        s.pop("dur", None)
+        s.pop("audio_lang", None)
+
+    return sources, tracks, servers, total_dur, combined_audio
 
 @app.get("/api/debug/{movie_id}")
 async def api_debug(movie_id: str):
@@ -1722,8 +2075,27 @@ async def api_debug(movie_id: str):
     return res
 
 @app.get("/api/source/{movie_id}")
-async def api_source_for_videojs(request: Request, movie_id: str):
+async def api_source_for_videojs(
+    request: Request,
+    movie_id: str,
+    quality: str = None,
+    audio: str = None,
+    aidx: int = -1,
+    sub: str = None,
+    strict: int = 0,
+):
     base_server = get_base_url(request)
+    qp = request.query_params
+    quality = quality or qp.get("quality")
+    audio = audio or qp.get("audio")
+    sub = sub or qp.get("sub") or qp.get("subtitle")
+    if aidx < 0 and qp.get("aidx") is not None:
+        try:
+            aidx = int(qp.get("aidx"))
+        except Exception:
+            pass
+    strict_q = bool(strict or qp.get("strict") in ("1", "true", "yes"))
+
     stream = {}
     try:
         data = await get_movie(movie_id)
@@ -1734,7 +2106,20 @@ async def api_source_for_videojs(request: Request, movie_id: str):
         stream = {}
 
     try:
-        sources, tracks, servers, duration = build_sources_tracks_servers(stream, base_server, "movie", movie_id)
+        sources, tracks, servers, duration, audio_tracks = await asyncio.to_thread(
+            build_sources_tracks_servers,
+            stream,
+            base_server,
+            "movie",
+            movie_id,
+            1,
+            1,
+            quality,
+            audio,
+            aidx,
+            sub,
+            strict_q,
+        )
         if not sources:
             return JSONResponse({"status": "error", "message": "No stream found for this movie ID across any servers"}, status_code=404)
 
@@ -1743,16 +2128,39 @@ async def api_source_for_videojs(request: Request, movie_id: str):
             "type": "movie",
             "movie_id": movie_id,
             "duration": duration,
+            "quality": sources[0].get("res") or _parse_target_res(quality),
             "servers": servers,
             "sources": sources,
+            "audio_tracks": audio_tracks,
             "tracks": tracks
         }
     except Exception as e:
         return JSONResponse({"status": "error", "message": str(e)}, status_code=500)
 
 @app.get("/api/source/tv/{tv_id}/{season}/{episode}")
-async def api_source_for_tv(request: Request, tv_id: str, season: int, episode: int):
+async def api_source_for_tv(
+    request: Request,
+    tv_id: str,
+    season: int,
+    episode: int,
+    quality: str = None,
+    audio: str = None,
+    aidx: int = -1,
+    sub: str = None,
+    strict: int = 0,
+):
     base_server = get_base_url(request)
+    qp = request.query_params
+    quality = quality or qp.get("quality")
+    audio = audio or qp.get("audio")
+    sub = sub or qp.get("sub") or qp.get("subtitle")
+    if aidx < 0 and qp.get("aidx") is not None:
+        try:
+            aidx = int(qp.get("aidx"))
+        except Exception:
+            pass
+    strict_q = bool(strict or qp.get("strict") in ("1", "true", "yes"))
+
     stream = {}
     try:
         data = await get_tv(tv_id, season, episode)
@@ -1763,7 +2171,20 @@ async def api_source_for_tv(request: Request, tv_id: str, season: int, episode: 
         stream = {}
 
     try:
-        sources, tracks, servers, duration = build_sources_tracks_servers(stream, base_server, "tv", tv_id, season, episode)
+        sources, tracks, servers, duration, audio_tracks = await asyncio.to_thread(
+            build_sources_tracks_servers,
+            stream,
+            base_server,
+            "tv",
+            tv_id,
+            season,
+            episode,
+            quality,
+            audio,
+            aidx,
+            sub,
+            strict_q,
+        )
         if not sources:
             return JSONResponse({"status": "error", "message": "No stream found for this TV episode across any servers"}, status_code=404)
 
@@ -1774,12 +2195,44 @@ async def api_source_for_tv(request: Request, tv_id: str, season: int, episode: 
             "season": season,
             "episode": episode,
             "duration": duration,
+            "quality": sources[0].get("res") or _parse_target_res(quality),
             "servers": servers,
             "sources": sources,
+            "audio_tracks": audio_tracks,
             "tracks": tracks
         }
     except Exception as e:
         return JSONResponse({"status": "error", "message": str(e)}, status_code=500)
+
+@app.get("/api/audio/{movie_id}")
+async def api_audio_movie(request: Request, movie_id: str, quality: str = None, audio: str = None):
+    res = await api_source_for_videojs(request, movie_id, quality=quality, audio=audio)
+    if isinstance(res, JSONResponse):
+        return res
+    return {
+        "status": "success",
+        "type": "movie",
+        "movie_id": movie_id,
+        "quality": res.get("quality"),
+        "total": len(res.get("audio_tracks") or []),
+        "audio_tracks": res.get("audio_tracks") or [],
+    }
+
+@app.get("/api/audio/tv/{tv_id}/{season}/{episode}")
+async def api_audio_tv(request: Request, tv_id: str, season: int, episode: int, quality: str = None, audio: str = None):
+    res = await api_source_for_tv(request, tv_id, season, episode, quality=quality, audio=audio)
+    if isinstance(res, JSONResponse):
+        return res
+    return {
+        "status": "success",
+        "type": "tv",
+        "tv_id": tv_id,
+        "season": season,
+        "episode": episode,
+        "quality": res.get("quality"),
+        "total": len(res.get("audio_tracks") or []),
+        "audio_tracks": res.get("audio_tracks") or [],
+    }
 
 # ==========================================
 # 4. Direct Playable Stream Endpoints
@@ -1796,7 +2249,7 @@ def pick_playable_stream(sources: list, codec: str = None, transcode: str = None
             if not s.get("isTranscode"):
                 return s["src"]
         return sources[0]["src"]
-    # For direct streams (/stream/{id}), prefer the seekable direct MP4 proxy with Range support
+    # Sources are pre-sorted highest resolution first (e.g. 2160p -> 1080p -> 720p)
     for s in sources:
         if not s.get("isTranscode"):
             return s["src"]
@@ -2146,7 +2599,16 @@ async def proxy_h264(request: Request, url: str, referer: str = None, origin: st
 
 # Universal On-Demand VOD-to-HLS Playlist & Segment Transcoder (H.264 + AAC MPEG-TS)
 @app.api_route("/proxy/vod.m3u8", methods=["GET", "HEAD"])
-async def proxy_vod_m3u8(request: Request, url: str, referer: str = None, origin: str = None, dur: float = 0.0, aidx: int = -1):
+async def proxy_vod_m3u8(
+    request: Request,
+    url: str,
+    referer: str = None,
+    origin: str = None,
+    dur: float = 0.0,
+    aidx: int = -1,
+    max_h: int = 0,
+    audio: str = None,
+):
     try:
         if request.method == "HEAD":
             return Response(
@@ -2164,19 +2626,20 @@ async def proxy_vod_m3u8(request: Request, url: str, referer: str = None, origin
         pix_fmt = info.get("pix_fmt") or ""
         a_streams = info.get("audio_streams") or [{"idx": 0, "codec": "unknown", "channels": 2, "lang": "und", "title": ""}]
 
-        # Choose Hindi track automatically if aidx not explicitly requested, else 0
-        chosen_a = a_streams[0]
-        if aidx >= 0 and aidx < len(a_streams):
-            chosen_a = a_streams[aidx]
-        else:
-            for st in a_streams:
-                if "hin" in st.get("lang", "") or "hindi" in st.get("title", ""):
-                    chosen_a = st
-                    break
+        chosen_pos = _match_audio_stream_index(a_streams, audio_pref=audio, aidx=aidx)
+        chosen_a = a_streams[chosen_pos]
 
-        seg_len = 10.0
+        # 4s segments keep 2160p HEVC->H.264 encoding fast so edge/player timeouts never trigger
+        seg_len = 4.0
         enc_u = urllib.parse.quote(stream_url)
-        extra = f"&vcodec={urllib.parse.quote(vcodec)}&pix_fmt={urllib.parse.quote(pix_fmt)}&acodec={urllib.parse.quote(chosen_a['codec'])}&ach={chosen_a['channels']}&aidx={chosen_a['idx']}"
+        extra = (
+            f"&vcodec={urllib.parse.quote(vcodec)}"
+            f"&pix_fmt={urllib.parse.quote(pix_fmt)}"
+            f"&acodec={urllib.parse.quote(chosen_a['codec'])}"
+            f"&ach={chosen_a['channels']}"
+            f"&aidx={chosen_a['idx']}"
+            f"&max_h={int(max_h)}"
+        )
         if ref:
             extra += f"&referer={urllib.parse.quote(ref)}"
         if orig:
@@ -2207,7 +2670,19 @@ async def proxy_vod_m3u8(request: Request, url: str, referer: str = None, origin
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"VOD m3u8 error: {e}")
 
-def _render_vod_ts_segment(stream_url: str, start: float, dur: float, vcodec: str, pix_fmt: str, acodec: str, ach: int, aidx: int, ref: str = None, orig: str = None) -> bytes:
+def _build_vod_ffmpeg_cmd(
+    stream_url: str,
+    start: float,
+    dur: float,
+    vcodec: str,
+    pix_fmt: str,
+    acodec: str,
+    ach: int,
+    aidx: int,
+    max_h: int = 0,
+    ref: str = None,
+    orig: str = None,
+) -> list:
     ffmpeg_bin = r"C:\ffmpeg\bin\ffmpeg.exe" if os.path.exists(r"C:\ffmpeg\bin\ffmpeg.exe") else "ffmpeg"
     hdrs = get_upstream_headers(stream_url, ref, orig)
     hdrs_str = _build_ffmpeg_headers_arg(hdrs)
@@ -2222,16 +2697,27 @@ def _render_vod_ts_segment(stream_url: str, start: float, dur: float, vcodec: st
         "-t", f"{max(0.5, min(20.0, float(dur))):.3f}",
         "-map", "0:v:0",
         "-map", f"0:a:{max(0, int(aidx))}?",
+        "-threads", "0",
     ]
 
-    if vcodec == "h264" and pix_fmt in ("yuv420p", "yuvj420p", ""):
+    if vcodec == "h264" and pix_fmt in ("yuv420p", "yuvj420p", "") and (int(max_h) <= 0 or int(max_h) >= 1080):
         cmd += ["-c:v", "copy", "-bsf:v", "h264_mp4toannexb"]
     else:
+        mh = int(max_h or 0)
+        if 0 < mh < 2160:
+            max_w = 1920 if mh == 1080 else (1280 if mh == 720 else (854 if mh == 480 else ((mh * 16 // 9) // 2 * 2)))
+            cmd += ["-vf", f"scale='min({max_w},iw)':-2"]
+        # Preserve native 2160p pixels when max_h >= 2160 or 0, with high bitrate ceiling for 4K clarity
+        if mh >= 2160 or mh <= 0:
+            crf_v, maxrate_v, bufsize_v = "23", "10000k", "20000k"
+        elif mh >= 1080:
+            crf_v, maxrate_v, bufsize_v = "23", "6000k", "12000k"
+        else:
+            crf_v, maxrate_v, bufsize_v = "23", "3500k", "7000k"
         cmd += [
-            "-vf", "scale='min(1280,iw)':-2",
             "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
-            "-pix_fmt", "yuv420p", "-profile:v", "main", "-level", "4.1",
-            "-crf", "23", "-maxrate", "3500k", "-bufsize", "7000k", "-g", "48", "-sc_threshold", "0"
+            "-pix_fmt", "yuv420p", "-profile:v", "main", "-level", "5.1",
+            "-crf", crf_v, "-maxrate", maxrate_v, "-bufsize", bufsize_v, "-g", "48", "-sc_threshold", "0"
         ]
 
     if acodec == "aac" and int(ach) <= 2:
@@ -2242,26 +2728,64 @@ def _render_vod_ts_segment(stream_url: str, start: float, dur: float, vcodec: st
     cmd += [
         "-output_ts_offset", f"{max(0.0, float(start)):.3f}",
         "-muxdelay", "0",
+        "-flush_packets", "1",
         "-f", "mpegts",
         "pipe:1"
     ]
-    proc = subprocess.run(cmd, capture_output=True, timeout=45)
-    if proc.returncode != 0 or not proc.stdout:
-        err_msg = (proc.stderr or b"").decode("utf-8", errors="ignore")[:300]
-        raise RuntimeError(f"ffmpeg failed ({proc.returncode}): {err_msg}")
-    return proc.stdout
+    return cmd
+
+def _start_vod_ffmpeg_proc(cmd: list):
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    first_chunk = proc.stdout.read1(32768) if hasattr(proc.stdout, "read1") else proc.stdout.read(8192)
+    if not first_chunk:
+        err_msg = b""
+        try:
+            proc.wait(timeout=5)
+            err_msg = proc.stderr.read() if proc.stderr else b""
+        except Exception:
+            proc.kill()
+        raise RuntimeError(f"ffmpeg failed ({proc.returncode}): {err_msg.decode('utf-8', errors='ignore')[:300]}")
+    return proc, first_chunk
+
+async def _stream_vod_ffmpeg(proc, first_chunk: bytes):
+    try:
+        yield first_chunk
+        read_fn = proc.stdout.read1 if hasattr(proc.stdout, "read1") else (lambda n: proc.stdout.read(n))
+        while True:
+            chunk = await asyncio.to_thread(read_fn, 65536)
+            if not chunk:
+                break
+            yield chunk
+    finally:
+        try:
+            if proc.stdout:
+                proc.stdout.close()
+        except Exception:
+            pass
+        try:
+            if proc.stderr:
+                proc.stderr.close()
+        except Exception:
+            pass
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                await asyncio.to_thread(proc.wait, 2)
+            except Exception:
+                proc.kill()
 
 @app.api_route("/proxy/vod_seg.ts", methods=["GET", "HEAD"])
 async def proxy_vod_segment(
     request: Request,
     url: str,
     start: float = 0.0,
-    dur: float = 10.0,
+    dur: float = 4.0,
     vcodec: str = "unknown",
     pix_fmt: str = "",
     acodec: str = "unknown",
     ach: int = 2,
     aidx: int = 0,
+    max_h: int = 0,
     referer: str = None,
     origin: str = None,
 ):
@@ -2276,16 +2800,14 @@ async def proxy_vod_segment(
         ref = _clean_proxy_param(referer)
         orig = _clean_proxy_param(origin)
 
-        ts_bytes = await asyncio.to_thread(
-            _render_vod_ts_segment, stream_url, start, dur, vcodec, pix_fmt, acodec, ach, aidx, ref, orig
-        )
-        return Response(
-            content=ts_bytes,
+        cmd = _build_vod_ffmpeg_cmd(stream_url, start, dur, vcodec, pix_fmt, acodec, ach, aidx, max_h, ref, orig)
+        proc, first_chunk = await asyncio.to_thread(_start_vod_ffmpeg_proc, cmd)
+        return StreamingResponse(
+            _stream_vod_ffmpeg(proc, first_chunk),
             media_type="video/mp2t",
             headers={
                 "Access-Control-Allow-Origin": "*",
                 "Access-Control-Allow-Headers": "*",
-                "Content-Length": str(len(ts_bytes)),
                 "Cache-Control": "public, max-age=300"
             }
         )
@@ -3124,7 +3646,7 @@ EMBED_HTML_TEMPLATE = """<!DOCTYPE html>
 
       showBuffering(true);
       if (source.type === 'application/x-mpegURL' && Hls.isSupported()) {
-        hlsInstance = new Hls({ debug: false, enableWorker: true, manifestLoadingTimeOut: 30000, fragLoadingTimeOut: 45000, fragLoadingMaxRetry: 4 });
+        hlsInstance = new Hls({ debug: false, enableWorker: true, manifestLoadingTimeOut: 30000, fragLoadingTimeOut: 60000, fragLoadingMaxRetry: 6 });
         hlsInstance.loadSource(source.src);
         hlsInstance.attachMedia(video);
         hlsInstance.on(Hls.Events.AUDIO_TRACKS_UPDATED, function(event, data) {
@@ -4362,7 +4884,7 @@ PLAYER_HTML_TEMPLATE = """<!DOCTYPE html>
 
       showBuffering(true);
       if (source.type === 'application/x-mpegURL' && Hls.isSupported()) {
-        hlsInstance = new Hls({ debug: false, enableWorker: true, manifestLoadingTimeOut: 30000, fragLoadingTimeOut: 45000, fragLoadingMaxRetry: 4 });
+        hlsInstance = new Hls({ debug: false, enableWorker: true, manifestLoadingTimeOut: 30000, fragLoadingTimeOut: 60000, fragLoadingMaxRetry: 6 });
         hlsInstance.loadSource(source.src);
         hlsInstance.attachMedia(video);
         hlsInstance.on(Hls.Events.AUDIO_TRACKS_UPDATED, function(event, data) {
